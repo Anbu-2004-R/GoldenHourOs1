@@ -44,6 +44,20 @@ itself unchanged:
 Do not describe 40, 30, 15, 5, 24 or 2.5 anywhere on the slide as clinical or evidence-based.
 They are the prototype's defaults.
 
+### Demo replay (measured OSRM ETAs from Walajah toll plaza, `data/routing/demo-corridor.csv`)
+
+If referencing the live app's Replay scenario rather than chainage 40.5 km (`P048`), use the
+measured driving ETAs from `data/routing/demo-corridor.csv`:
+
+| HOSPITAL | MEASURED ETA | DISTANCE | GATE / STATUS |
+| --- | --- | --- | --- |
+| GHQH Walajah | 4.4 min | 5.3 km | **Nearest**. Excluded by 7.5h-old stale demo row in the fixture comparison (and fails the CRITICAL gate on unverified trauma surgery in the sourced seed, where Kalaignar carries the 7.5h stale demo row) |
+| CMC Vellore Ranipet | 20.9 min | 20.5 km | **Selected** (both trauma surgeon and CT evidenced) |
+| GH Sriperumbudur | 48.7 min | 64.3 km | Gate FAIL (surgeon and CT unverified; also past 45 min CRITICAL ceiling) |
+| KCSSH Guindy (Kalaignar) | 76.9 min | 98.4 km | Excluded by 7.5h-old stale demo row (>6h) and unverified surgeon (past 45 min ceiling) |
+
+A distance-only rule would pick Walajah (4.4 min) instead of CMC Vellore Ranipet (20.9 min).
+
 ### Option B: the app moves to the sourced rows
 
 Replace the whole hospital table (the rows Arogya Trauma, District Govt, Metro
@@ -239,6 +253,7 @@ correct 12 is better than a squeezed 10, and the ten is a recommendation.
 | faster than nearest-then-transfer, no handover | median 21.7 min | data/corridor_transfer_arm_v2.csv, difference_wait0_free_flow_minutes |
 | faster with a 15-minute handover | median 36.7 min | same file, plus 15 |
 | points where the gate and the nearest hospital agree | 61 | data/corridor_gate_real.csv |
+| demo replay ETAs from Walajah toll plaza | Walajah 4.4 min (nearest, excluded by 7.5h stale demo row / unverified surgeon; distance-only picks Walajah), Ranipet 20.9 min (selected), Sriperumbudur 48.7 min, Kalaignar 76.9 min | data/routing/demo-corridor.csv |
 | real facility table on slide 7, Option B | ETA 8.0 / 36.2 / 44.8, all pass or fail as shown | data/corridor_gate_real.csv, row P048 |
 | corridor black spots and accidents, slide 3 | 46 black spots; 786 accidents and 79 deaths, Jan 2019 to Sep 2022 | data/sources.csv, S17 |
 | sanctioned CT cost, slide 11 | Rs 3.22 crore | data/sources.csv, S5 |

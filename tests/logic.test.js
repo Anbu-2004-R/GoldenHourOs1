@@ -270,4 +270,5 @@ test('ATMIST is derived from triage, never hard-coded', () => {
   assert.match(atmist.T_treatment, /3 of 4/);
   assert.equal(atmist.destination, 'Arogya Trauma Centre');
   assert.equal(atmist.etaMinutes, 12);
+  assert.equal(atmist.allergyWarning, 'Not known (no Medical ID in this demo)');
 });

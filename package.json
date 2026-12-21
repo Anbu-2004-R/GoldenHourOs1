@@ -9,6 +9,7 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "node src/server.js",
+    "build": "node -e \"const fs=require('node:fs');if(!fs.existsSync('public/team/index.html'))throw new Error('Missing public/team/index.html');console.log('Prebuilt frontend ready at public/team');\"",
     "test": "node --test tests/*.test.js"
   },
   "dependencies": {

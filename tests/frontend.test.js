@@ -15,8 +15,15 @@ test('the team bundle is served from the app root with its assets', () => {
   assert.ok(teamIndex.includes('<div id="root">'), 'React mount point present');
   assert.match(teamIndex, /src="\/assets\/index-[A-Za-z0-9_-]+\.js"/, 'built script is referenced');
   const assets = fs.readdirSync(path.join(root, 'public', 'team', 'assets'));
-  assert.ok(assets.some((f) => f.endsWith('.js')), 'bundle js exists');
+  const jsFiles = assets.filter((f) => f.endsWith('.js'));
+  assert.ok(jsFiles.length > 0, 'bundle js exists');
   assert.ok(assets.some((f) => f.endsWith('.css')), 'bundle css exists');
+  const bundleJs = jsFiles.map((f) => fs.readFileSync(path.join(root, 'public', 'team', 'assets', f), 'utf8')).join('\n');
+  assert.ok(bundleJs.includes('/api/auth/demo'), 'frontend uses /auth/demo endpoint for JWTs');
+  assert.ok(bundleJs.includes('acknowledged — trauma team preparing'), 'dispatch renders ack banner text');
+  assert.ok(bundleJs.includes('Not known (no Medical ID in this demo)'), 'updated allergy warning text present');
+  assert.equal(bundleJs.includes('None recorded (this demo has no Medical ID)'), false, 'old allergy warning removed');
+  assert.ok(bundleJs.includes('OSRM driving'), 'ETA source formatting present');
 });
 
 test('our own page still speaks the Section 11 contract', () => {

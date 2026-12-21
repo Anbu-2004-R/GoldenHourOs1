@@ -1,0 +1,5 @@
+{
+  "name": "Golden Hour OS",
+  "description": "Emergency trauma triage, right-hospital hard-gate routing, ambulance dispatch, and hospital ATMIST pre-alert chain.",
+  "requestFramePermissions": []
+}

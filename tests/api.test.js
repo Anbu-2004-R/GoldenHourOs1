@@ -705,3 +705,129 @@ test('demo age edit: the selected record goes past 6h, the destination is withdr
   assert.equal(confirmed.body.routing.destination.hospitalId, 'arogya', 'confirming the record brings the destination back');
   await env.close();
 });
+
+test('Item 1: hospital ack records numeric acknowledgedAt on dispatch snapshot, and reroute clears old acknowledgement', async () => {
+  const env = await boot();
+  await demoChain(env);
+  const preAck = (await env.call('GET', '/state?role=dispatch', { role: 'dispatch' })).body;
+  assert.equal(typeof preAck.incident.ambulanceDispatchedAt, 'number');
+  assert.equal(preAck.incident.preAlertAck, null);
+  assert.equal(preAck.preAlerts[0].acknowledgedAt, null);
+
+  const ack = await env.call('POST', '/hospitals/arogya/pre-alert/ack', { role: 'hospital' });
+  assert.equal(ack.status, 200);
+  const afterAck = (await env.call('GET', '/state?role=dispatch', { role: 'dispatch' })).body;
+  assert.equal(typeof afterAck.preAlerts[0].acknowledgedAt, 'number');
+  assert.ok(afterAck.preAlerts[0].acknowledgedAt > 0);
+  assert.equal(afterAck.preAlerts[0].hospitalName, 'CMC Vellore Ranipet Campus');
+  assert.deepEqual(afterAck.incident.preAlertAck, {
+    hospitalId: 'arogya',
+    hospitalName: 'CMC Vellore Ranipet Campus',
+    acknowledgedAt: afterAck.preAlerts[0].acknowledgedAt
+  });
+  assert.equal(afterAck.atmist.allergyWarning, 'Not known (no Medical ID in this demo)');
+
+  // Reroute to metro: old acknowledgement must be cleared and metro starts in waiting state.
+  const rerouted = await env.call('POST', '/dispatch/override', {
+    role: 'dispatch',
+    body: { hospitalId: 'metro', reason: 'Transfer to Sriperumbudur for capacity' }
+  });
+  assert.equal(rerouted.status, 200);
+  const afterReroute = (await env.call('GET', '/state?role=dispatch', { role: 'dispatch' })).body;
+  assert.equal(afterReroute.incident.destinationId, 'metro');
+  assert.equal(afterReroute.incident.preAlertAck, null, 'old acknowledgement cleared on reroute');
+  assert.equal(afterReroute.preAlerts.length, 2);
+  assert.equal(afterReroute.preAlerts[0].status, 'cancelled');
+  assert.equal(afterReroute.preAlerts[0].acknowledgedAt, null);
+  assert.equal(afterReroute.preAlerts[1].hospitalId, 'metro');
+  assert.equal(afterReroute.preAlerts[1].status, 'sent');
+  assert.equal(afterReroute.preAlerts[1].acknowledgedAt, null);
+  await env.close();
+});
+
+test('Item 2: forged X-Role rejected in production mode, /auth/demo issues scoped JWTs, hospital isolation enforced', async () => {
+  const env = await boot({ allowDemoRoleHeader: false });
+
+  // Forged X-Role headers must return 403 on all staff endpoints.
+  assert.equal((await env.call('GET', '/state?role=dispatch', { role: 'dispatch' })).status, 403);
+  assert.equal((await env.call('POST', '/reset', { role: 'dispatch' })).status, 403);
+  assert.equal((await env.call('POST', '/dispatch/override', { role: 'dispatch', body: { hospitalId: 'metro', reason: 'forged' } })).status, 403);
+  assert.equal((await env.call('PATCH', '/hospitals/arogya/capability', { role: 'hospital', body: { ct: false } })).status, 403);
+
+  // /auth/demo rejects invalid role or unknown hospital.
+  assert.equal((await env.call('POST', '/auth/demo', { body: { role: 'wizard' } })).status, 400);
+  assert.equal((await env.call('POST', '/auth/demo', { body: { role: 'hospital', hospitalId: 'nope' } })).status, 404);
+
+  // Mint real JWTs via /auth/demo.
+  const dispAuth = await env.call('POST', '/auth/demo', { body: { role: 'dispatch' } });
+  assert.equal(dispAuth.status, 200);
+  assert.equal(dispAuth.body.role, 'dispatch');
+  assert.equal(typeof dispAuth.body.token, 'string');
+
+  const hospAuth = await env.call('POST', '/auth/demo', { body: { role: 'hospital', hospitalId: 'arogya' } });
+  assert.equal(hospAuth.status, 200);
+  assert.equal(hospAuth.body.role, 'hospital');
+  assert.equal(hospAuth.body.hospitalId, 'arogya');
+
+  // Dispatch token works on protected routes and exposes ETA provenance.
+  assert.equal((await env.call('POST', '/reset', { token: dispAuth.body.token })).status, 200);
+  await demoChain(env);
+  const dispState = await env.call('GET', '/state?role=dispatch', { token: dispAuth.body.token });
+  assert.equal(dispState.status, 200);
+  assert.equal(dispState.body.routing.evaluated[0].etaSource, 'measured');
+  assert.equal(dispState.body.routing.evaluated[0].etaEngine, 'OSRM /route/v1/driving');
+  assert.equal(dispState.body.routing.evaluated[0].etaRetrievedAt, '2026-12-21');
+
+  // Hospital token cannot edit another hospital, ack another hospital, or see another hospital's blood stock.
+  const hospState = await env.call('GET', '/state?role=hospital', { token: hospAuth.body.token });
+  assert.equal(hospState.status, 200);
+  assert.ok(hospState.body.hospitals.find((h) => h.id === 'arogya').bloodStock);
+  assert.equal('bloodStock' in hospState.body.hospitals.find((h) => h.id === 'metro'), false);
+  assert.equal((await env.call('PATCH', '/hospitals/metro/capability', { token: hospAuth.body.token, body: { ct: true } })).status, 403);
+  assert.equal((await env.call('POST', '/hospitals/metro/pre-alert/ack', { token: hospAuth.body.token })).status, 403);
+  assert.equal((await env.call('POST', '/hospitals/arogya/pre-alert/ack', { token: hospAuth.body.token })).status, 200);
+  await env.close();
+});
+
+test('Item 7: unauthenticated POST /incidents and GET /incidents/current return bystander shape only', async () => {
+  const env = await boot({ allowDemoRoleHeader: false });
+
+  // Unauthenticated (or forged X-Role) POST /incidents must return bystander payload only.
+  const created = await env.call('POST', '/incidents', { role: 'dispatch' });
+  assert.equal(created.status, 201);
+  assert.equal(created.body.incident.bloodGroup, undefined);
+  assert.equal(created.body.incident.bloodGroupAssumed, undefined);
+  assert.equal(created.body.incident.provenance, undefined);
+  assert.equal(created.body.incident.preAlertAck, undefined);
+  assert.equal(created.body.atmist, null);
+  assert.deepEqual(created.body.preAlerts, []);
+  assert.deepEqual(created.body.apiLog, []);
+  assert.equal(/blood/i.test(JSON.stringify(created.body)), false);
+
+  const token = created.body.incident.qrToken;
+  await env.call('POST', '/incidents/current/triage', {
+    body: { token, eye: 3, verbal: 1, motor: 2, severeBleeding: true, guideStepsDone: 2 }
+  });
+
+  // Unauthenticated GET /incidents/current (even with forged X-Role) strips sensitive incident fields.
+  const curUnauth = await env.call('GET', '/incidents/current', { role: 'dispatch' });
+  assert.equal(curUnauth.status, 200);
+  assert.equal(curUnauth.body.incident.bloodGroup, undefined);
+  assert.equal(curUnauth.body.incident.bloodGroupAssumed, undefined);
+  assert.equal(curUnauth.body.incident.provenance, undefined);
+  assert.equal(curUnauth.body.incident.preAlertAck, undefined);
+
+  // Authenticated dispatch JWT receives full dispatch shape on both endpoints.
+  const dispAuth = await env.call('POST', '/auth/demo', { body: { role: 'dispatch' } });
+  const curAuthed = await env.call('GET', '/incidents/current', { token: dispAuth.body.token });
+  assert.equal(curAuthed.status, 200);
+  assert.equal(curAuthed.body.incident.bloodGroup, 'O+');
+  assert.ok(curAuthed.body.incident.provenance);
+
+  const createdAuthed = await env.call('POST', '/incidents', { token: dispAuth.body.token });
+  assert.equal(createdAuthed.status, 201);
+  assert.equal(createdAuthed.body.incident.bloodGroup, 'O+');
+  assert.ok(createdAuthed.body.apiLog.length > 0);
+  await env.close();
+});
+

@@ -22,6 +22,7 @@ const { reset: resetDb } = require('./db');
 const COOKIE_NAME = 'ghos_sid';
 const SID_RE = /^[a-f0-9]{32}$/;
 const MINUTE = 60 * 1000;
+const EPHEMERAL_JWT_SECRET = crypto.randomBytes(32).toString('hex');
 
 function parseCookies(header) {
   const out = {};
@@ -43,6 +44,7 @@ function createSessionServer(opts = {}) {
   const evictMs = opts.evictMs ?? Number(process.env.DEMO_SESSION_EVICT_MS ?? 60 * MINUTE);
   const maxSessions = opts.maxSessions ?? Number(process.env.DEMO_SESSION_MAX ?? 150);
   const appOpts = opts.appOpts || {};
+  const sharedJwtSecret = appOpts.jwtSecret || process.env.JWT_SECRET || EPHEMERAL_JWT_SECRET;
 
   const app = express();
   app.disable('x-powered-by');
@@ -61,7 +63,7 @@ function createSessionServer(opts = {}) {
   let shared = null;
 
   function newSession() {
-    const child = createApp({ ...appOpts, dbPath: ':memory:' });
+    const child = createApp({ jwtSecret: sharedJwtSecret, ...appOpts, dbPath: ':memory:' });
     return { app: child, createdAt: Date.now(), lastSeen: Date.now() };
   }
 
@@ -117,7 +119,10 @@ function createSessionServer(opts = {}) {
     session.lastSeen = now;
 
     if (fresh) {
-      res.setHeader('set-cookie', `${COOKIE_NAME}=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.round(evictMs / 1000)}`);
+      const xfProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+      const isHttps = req.secure || xfProto === 'https';
+      const sameSite = isHttps ? 'SameSite=None; Secure; Partitioned' : 'SameSite=Lax';
+      res.setHeader('set-cookie', `${COOKIE_NAME}=${sid}; Path=/; HttpOnly; ${sameSite}; Max-Age=${Math.round(evictMs / 1000)}`);
     }
     req.demoSessionId = sid;
     session.app(req, res, next);

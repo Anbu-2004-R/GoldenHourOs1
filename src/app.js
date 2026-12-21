@@ -3,6 +3,7 @@
 // Role shaping, hard rules and idempotency live here; pure maths lives in logic.js.
 const path = require('node:path');
 const fs = require('node:fs');
+const crypto = require('node:crypto');
 const express = require('express');
 const cors = require('cors');
 const { openDb, reset: resetDb, ensureSeed, SEED_HOSPITALS, SEED_HOSPITAL_META, DEMO_FRESHNESS } = require('./db');
@@ -11,6 +12,7 @@ const geo = require('./geo');
 const { hashPassword, verifyPassword, signToken, verifyToken } = require('./auth');
 
 const ROLES = ['bystander', 'dispatch', 'hospital', 'admin'];
+const EPHEMERAL_JWT_SECRET = crypto.randomBytes(32).toString('hex');
 
 // The demo clock the page runs at. Metrics are real seconds; this is the multiplier the
 // UI applies, and the API reports it so a reader can convert one into the other.
@@ -19,7 +21,7 @@ const QR_TOKEN_RE = /^[a-z0-9][a-z0-9-]{3,39}$/;
 
 function createApp(opts = {}) {
   const dbPath = opts.dbPath ?? process.env.DB_PATH ?? './golden-hour.db';
-  const jwtSecret = opts.jwtSecret ?? process.env.JWT_SECRET ?? 'golden-hour-demo-secret-change-me';
+  const jwtSecret = opts.jwtSecret ?? process.env.JWT_SECRET ?? EPHEMERAL_JWT_SECRET;
   const allowDemoRoleHeader = opts.allowDemoRoleHeader
     ?? (String(process.env.ALLOW_DEMO_ROLE_HEADER ?? 'true').toLowerCase() !== 'false');
   const escalationDeadlineMs = opts.escalationDeadlineMs ?? Number(process.env.ESCALATION_DEADLINE_MS ?? 20000);
@@ -101,7 +103,8 @@ function createApp(opts = {}) {
       caseRef: inc.case_ref || null,
       freshnessBasis: inc.freshness_basis || null,
       mechanism: inc.mechanism, patientAge: inc.patient_age, bloodGroup: inc.blood_group, status: inc.status,
-      ambulanceId: inc.ambulance_id, destinationId: inc.destination_id,
+      ambulanceId: inc.ambulance_id, ambulanceDispatchedAt: inc.ambulance_dispatched_at ?? null,
+      destinationId: inc.destination_id,
       destinationPending: Boolean(inc.destination_pending), guideStepsDone: inc.guide_steps_done,
       overrideReason: inc.override_reason || null,
       extraAmbulance: Boolean(inc.extra_ambulance),
@@ -119,6 +122,13 @@ function createApp(opts = {}) {
         allergy: 'no Medical ID in this demo; no allergy is recorded or inferred'
       }
     };
+  }
+
+  function bystanderIncidentOut(inc) {
+    const out = incidentOut(inc);
+    if (!out) return null;
+    const { bloodGroup, bloodGroupAssumed, overrideReason, provenance, preAlertAck, ...rest } = out;
+    return rest;
   }
 
   function fireAlerts(inc, now = Date.now()) {
@@ -154,7 +164,7 @@ function createApp(opts = {}) {
 
     if (previous && previous !== next) {
       // Rule 8: any destination change cancels the previous hospital's pre-alert first.
-      db.prepare("UPDATE pre_alerts SET status = 'cancelled' WHERE incident_id = ? AND status IN ('sent','acknowledged')").run(inc.id);
+      db.prepare("UPDATE pre_alerts SET status = 'cancelled', acknowledged_at = NULL WHERE incident_id = ? AND status IN ('sent','acknowledged')").run(inc.id);
       audit(role, 'router reroute', `Destination ${previous} -> ${next || 'PENDING'}; previous pre-alert cancelled`);
     }
 
@@ -188,7 +198,7 @@ function createApp(opts = {}) {
         continue;
       }
       const evaluation = L.evaluateRouting(hospitals, tri, inc.blood_group, now);
-      db.prepare("UPDATE pre_alerts SET status = 'cancelled' WHERE incident_id = ? AND status IN ('sent','acknowledged')").run(inc.id);
+      db.prepare("UPDATE pre_alerts SET status = 'cancelled', acknowledged_at = NULL WHERE incident_id = ? AND status IN ('sent','acknowledged')").run(inc.id);
       const label = 'AUTODEFAULT after escalation timeout: stabilise-then-transfer, supervisor alarmed';
       db.prepare('UPDATE incidents SET destination_id = ?, destination_pending = 0, override_reason = ?, status = ? WHERE id = ?')
         .run(nearest.id, label, 'pre-alert sent', inc.id);
@@ -215,7 +225,7 @@ function createApp(opts = {}) {
     const basisAt = inc.freshness_basis ? inc.detected_at : null;
     return hospitals.map((h) => {
       const withEta = measured[h.id]
-        ? { ...h, etaMinutes: measured[h.id].minutes, etaKm: measured[h.id].km, etaSource: 'measured', etaEngine: measured[h.id].engine }
+        ? { ...h, etaMinutes: measured[h.id].minutes, etaKm: measured[h.id].km, etaSource: 'measured', etaEngine: measured[h.id].engine, etaRetrievedAt: measured[h.id].retrievedAt || null }
         : { ...h, etaSource: 'none' };
       if (basisAt == null) return withEta;
       return { ...withEta, lastConfirmedAt: basisAt, freshnessNote: inc.freshness_basis, freshnessAssumed: true };
@@ -278,7 +288,7 @@ function createApp(opts = {}) {
           traumaSurgeon: cap.traumaSurgeon === 'yes', ct: cap.ct === 'yes',
           corridorNote: cap.corridorNote || null,
           source: cap.source || null, surgeonBasis: cap.surgeonBasis || null, ctBasis: cap.ctBasis || null,
-          etaSource: cap.etaSource || 'seed', etaKm: cap.etaKm == null ? null : cap.etaKm, etaEngine: cap.etaEngine || null,
+          etaSource: cap.etaSource || 'seed', etaKm: cap.etaKm == null ? null : cap.etaKm, etaEngine: cap.etaEngine || null, etaRetrievedAt: cap.etaRetrievedAt || null,
           traumaSurgeonState: cap.traumaSurgeon, ctState: cap.ct,
           icuBeds: cap.icuBeds, ventilators: cap.ventilators
         };
@@ -299,10 +309,31 @@ function createApp(opts = {}) {
       };
     }
 
+    const hospitalNames = Object.fromEntries(hospitals.map((h) => [h.id, h.name]));
     const preAlerts = inc
       ? db.prepare('SELECT * FROM pre_alerts WHERE incident_id = ? ORDER BY id ASC').all(inc.id)
-        .map((p) => ({ id: p.id, hospitalId: p.hospital_id, how: p.how, status: p.status, at: p.at, atmist: JSON.parse(p.atmist) }))
+        .map((p) => ({
+          id: p.id,
+          hospitalId: p.hospital_id,
+          hospitalName: hospitalNames[p.hospital_id] || p.hospital_id,
+          how: p.how,
+          status: p.status,
+          at: p.at,
+          acknowledgedAt: p.acknowledged_at ?? null,
+          atmist: JSON.parse(p.atmist)
+        }))
       : [];
+    const activeAck = inc && inc.destination_id && !inc.destination_pending
+      ? [...preAlerts].reverse().find((p) => p.status === 'acknowledged' && p.hospitalId === inc.destination_id)
+      : null;
+    const incOut = inc
+      ? {
+        ...incidentOut(inc),
+        preAlertAck: activeAck && activeAck.acknowledgedAt
+          ? { hospitalId: activeAck.hospitalId, hospitalName: activeAck.hospitalName, acknowledgedAt: activeAck.acknowledgedAt }
+          : null
+      }
+      : null;
     const alerts = inc
       ? db.prepare('SELECT type, text, at FROM alerts WHERE incident_id = ? ORDER BY id ASC').all(inc.id)
         .map((a) => ({ type: a.type === 'family' ? 'family_sms' : a.type, text: a.text, at: a.at }))
@@ -318,6 +349,8 @@ function createApp(opts = {}) {
       // false under a UI that says otherwise, which is exactly the kind of quiet lie a
       // reviewer should not have to catch.
       simulated: true,
+      demoScale: DEMO_CLOCK_SCALE,
+      serverTime: now,
       simulation: {
         clockScale: DEMO_CLOCK_SCALE,
         incident: 'synthetic demo incident',
@@ -328,7 +361,7 @@ function createApp(opts = {}) {
       },
       hospitals,
       ambulances,
-      incident: incidentOut(inc),
+      incident: incOut,
       triage: tri ? { eye: tri.eye, verbal: tri.verbal, motor: tri.motor, score: tri.score, severity: tri.severity, redFlags: tri.redFlags, redFlagOverride: tri.redFlagOverride } : null,
       routing,
       preAlerts,
@@ -370,11 +403,13 @@ function createApp(opts = {}) {
     if (role === 'bystander') {
       return {
         simulated: snapshot.simulated,
+        demoScale: snapshot.demoScale,
+        serverTime: snapshot.serverTime,
         hospitals: snapshot.hospitals.map(({ bloodStock, bloodStockPublished, lastConfirmedBy, source, note, ...h }) => h),
         ambulances: snapshot.ambulances,
         // Rule 10: the bystander sees the incident, never the blood group or the
         // provenance block that names it.
-        incident: snapshot.incident ? (({ bloodGroup, bloodGroupAssumed, overrideReason, provenance, ...rest }) => rest)(snapshot.incident) : null,
+        incident: snapshot.incident ? (({ bloodGroup, bloodGroupAssumed, overrideReason, provenance, preAlertAck, ...rest }) => rest)(snapshot.incident) : null,
         triage: snapshot.triage,
         routing: snapshot.routing
           ? {
@@ -478,6 +513,25 @@ function createApp(opts = {}) {
     res.json({ token, role: user.role, hospitalId: user.hospital_id });
   });
 
+  // Mints a scoped demo JWT per role so the no-login demo works without ALLOW_DEMO_ROLE_HEADER.
+  router.post('/auth/demo', (req, res) => {
+    const body = req.body || {};
+    const role = String(body.role || '').trim().toLowerCase();
+    if (!['dispatch', 'hospital', 'admin'].includes(role)) {
+      return fail(res, 400, 'BAD_ROLE', 'Demo token role must be dispatch, hospital, or admin.');
+    }
+    let hospitalId = null;
+    if (role === 'hospital') {
+      hospitalId = String(body.hospitalId || 'arogya').trim();
+      const hospital = db.prepare('SELECT id FROM hospitals WHERE id = ?').get(hospitalId);
+      if (!hospital) return fail(res, 404, 'NO_HOSPITAL', `No hospital ${hospitalId}.`);
+    }
+    const sub = role === 'hospital' ? `demo-${hospitalId}` : `demo-${role}`;
+    const token = signToken({ sub, role, hospitalId }, jwtSecret);
+    audit(role, 'auth/demo', `Demo JWT issued for ${role}${hospitalId ? ` (${hospitalId})` : ''}`);
+    res.json({ token, role, hospitalId, username: sub, demo: true });
+  });
+
   router.get('/state', (req, res) => {
     const asked = String(req.query.role || req.auth.role || '').toLowerCase();
     let role = ROLES.includes(asked) ? asked : null;
@@ -504,6 +558,7 @@ function createApp(opts = {}) {
   });
 
   router.post('/incidents', (req, res) => {
+    if (req.auth.error) return fail(res, 401, 'INVALID_TOKEN', 'Authorization token is invalid or expired.');
     const now = Date.now();
     const body = req.body || {};
     const asked = String(body.token || '').trim();
@@ -552,18 +607,21 @@ function createApp(opts = {}) {
       .run(id, now, now, location, caseRef ? 'case replay (documented incident)' : 'two-wheeler crash (simulated)',
         'not collected (demo)', 'O+', 'detected', token, now, originLat, originLon, originLabel, routingSet, caseRef, freshnessBasis);
     audit(req.auth.role || 'public', 'incidents', `Incident ${id} created at ${location}, sticker ${token}${routingSet ? `, routing set ${routingSet}` : ''}`);
-    res.status(201).json(buildSnapshot(req.auth.role || 'dispatch', { hospitalId: req.auth.hospitalId }));
+    const responseRole = (req.auth.role === 'dispatch' || req.auth.role === 'admin') ? req.auth.role : 'bystander';
+    res.status(201).json(buildSnapshot(responseRole, { hospitalId: req.auth.hospitalId }));
   });
 
   // Public: the bystander page checks the sticker in its URL against the active incident.
   router.get('/incidents/current', (req, res) => {
+    if (req.auth.error) return fail(res, 401, 'INVALID_TOKEN', 'Authorization token is invalid or expired.');
     const inc = getCurrentIncident();
     if (!inc) return fail(res, 404, 'NO_INCIDENT', 'No active incident.');
     const token = String(req.query.token || '').trim();
     if (token && token !== inc.qr_token) {
       return fail(res, 403, 'TOKEN_MISMATCH', 'That QR sticker does not belong to the active incident.');
     }
-    res.json({ incident: incidentOut(inc), triage: getTriage(inc.id) });
+    const isStaff = req.auth.role === 'dispatch' || req.auth.role === 'admin';
+    res.json({ incident: isStaff ? incidentOut(inc) : bystanderIncidentOut(inc), triage: getTriage(inc.id) });
   });
 
   // Public: the QR bystander submits the 4-question triage screen.
@@ -589,16 +647,18 @@ function createApp(opts = {}) {
 
     // Rule 2: the ambulance goes to the scene immediately, never waiting for a destination.
     let ambulanceId = inc.ambulance_id;
+    let ambulanceDispatchedAt = inc.ambulance_dispatched_at || null;
     if (!ambulanceId) {
       const amb = db.prepare("SELECT * FROM ambulances WHERE status = 'available' ORDER BY eta_minutes ASC LIMIT 1").get();
       if (amb) {
         ambulanceId = amb.id;
+        ambulanceDispatchedAt = now;
         db.prepare("UPDATE ambulances SET status = 'dispatched' WHERE id = ?").run(amb.id);
       }
     }
     const guidanceSeconds = Math.round(((now - (inc.qr_opened_at || inc.detected_at)) / 100)) / 10;
-    db.prepare("UPDATE incidents SET status = 'ambulance-to-scene', ambulance_id = ?, guide_steps_done = ?, guidance_seconds = ? WHERE id = ?")
-      .run(ambulanceId, guideStepsDone, guidanceSeconds, inc.id);
+    db.prepare("UPDATE incidents SET status = 'ambulance-to-scene', ambulance_id = ?, ambulance_dispatched_at = ?, guide_steps_done = ?, guidance_seconds = ? WHERE id = ?")
+      .run(ambulanceId, ambulanceDispatchedAt, guideStepsDone, guidanceSeconds, inc.id);
     // Section 5.1: multiple patients means a red flag AND an extra ambulance requested.
     // Additive: the single-patient path never enters this block.
     if (tri.extraAmbulance) {
@@ -630,9 +690,10 @@ function createApp(opts = {}) {
     const amb = db.prepare('SELECT * FROM ambulances WHERE id = ?').get(ambulanceId);
     if (!amb) return fail(res, 404, 'NO_AMBULANCE', `No ambulance ${ambulanceId}.`);
     if (inc.ambulance_id === ambulanceId) return res.json(buildSnapshot('dispatch'));
+    const now = Date.now();
     if (inc.ambulance_id) db.prepare("UPDATE ambulances SET status = 'available' WHERE id = ?").run(inc.ambulance_id);
     db.prepare("UPDATE ambulances SET status = 'dispatched' WHERE id = ?").run(ambulanceId);
-    db.prepare('UPDATE incidents SET ambulance_id = ? WHERE id = ?').run(ambulanceId, inc.id);
+    db.prepare('UPDATE incidents SET ambulance_id = ?, ambulance_dispatched_at = ? WHERE id = ?').run(ambulanceId, now, inc.id);
     // Rule 9: reassignment never resends the family/volunteer alerts.
     fireAlerts(getIncident(inc.id));
     audit('dispatch', 'dispatch/assign', `${inc.id}: ambulance ${inc.ambulance_id || 'none'} -> ${ambulanceId}`);
@@ -656,7 +717,7 @@ function createApp(opts = {}) {
     if (!tri) return fail(res, 400, 'NO_TRIAGE', 'Triage must be submitted before a destination can be chosen.');
     const now = Date.now();
     const evaluation = L.evaluateRouting(hospitals, tri, inc.blood_group, now);
-    db.prepare("UPDATE pre_alerts SET status = 'cancelled' WHERE incident_id = ? AND status IN ('sent','acknowledged')").run(inc.id);
+    db.prepare("UPDATE pre_alerts SET status = 'cancelled', acknowledged_at = NULL WHERE incident_id = ? AND status IN ('sent','acknowledged')").run(inc.id);
     const label = String(reason).trim();
     db.prepare('UPDATE incidents SET destination_id = ?, destination_pending = 0, override_reason = ?, status = ? WHERE id = ?')
       .run(hospital.id, label, 'pre-alert sent', inc.id);
@@ -767,7 +828,8 @@ function createApp(opts = {}) {
       if (cancelled) return fail(res, 409, 'PRE_ALERT_CANCELLED', 'That pre-alert was cancelled (the incident was rerouted). There is nothing to acknowledge.');
       return fail(res, 404, 'NO_PRE_ALERT', 'No pre-alert is waiting for this hospital.');
     }
-    db.prepare("UPDATE pre_alerts SET status = 'acknowledged' WHERE id = ?").run(active.id);
+    const now = Date.now();
+    db.prepare("UPDATE pre_alerts SET status = 'acknowledged', acknowledged_at = ? WHERE id = ?").run(now, active.id);
     db.prepare("UPDATE incidents SET status = 'acknowledged' WHERE id = ?").run(inc.id);
     audit('hospital', 'pre-alert/ack', `${(SEED_HOSPITALS.find((h) => h.id === id) || {}).name || id} acknowledged the ATMIST pre-alert for ${inc.id}`);
     res.json(buildSnapshot('hospital', { hospitalId: id, stripOtherHospitals: req.auth.via === 'jwt' }));

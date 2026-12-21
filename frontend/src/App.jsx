@@ -180,7 +180,7 @@ function buildAtmist(e, t, n, r) {
     destination: n ? n.name : `PENDING (routing blocked)`,
     etaMinutes: n ? n.etaMinutes : 0,
     bloodGroup: e.bloodGroup ?? `Not known`,
-    allergyWarning: e.allergyWarning ?? `None recorded`
+    allergyWarning: e.allergyWarning ?? `Not known (no Medical ID in this demo)`
   };
 }
 var demoClockScale = 30,
@@ -681,25 +681,61 @@ var mockAdapter = {
     }
   },
   adapterMode = `real`,
-  session = null;
+  session = null,
+  demoTokens = new Map();
 function getAdapterMode() {
   return adapterMode;
 }
 function getSession() {
   return session;
 }
+async function getDemoToken(role, hospitalId, forceRefresh = !1) {
+  let key = role === `hospital` ? `hospital:${hospitalId || `arogya`}` : role;
+  if (!forceRefresh && demoTokens.has(key)) return demoTokens.get(key);
+  let res = await fetch(`/api/auth/demo`, {
+    method: `POST`,
+    headers: {
+      "Content-Type": `application/json`
+    },
+    body: JSON.stringify(role === `hospital` ? {
+      role,
+      hospitalId: hospitalId || `arogya`
+    } : {
+      role
+    })
+  });
+  let data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.token) {
+    throw Error(data?.error?.message || `Unable to mint demo token (${res.status})`);
+  }
+  return demoTokens.set(key, data), data;
+}
 async function apiFetch(e, t = {}) {
   let n = `${e}`,
     r = {
       "Content-Type": `application/json`
-    };
-  session?.token && t.role !== `bystander` ? r.Authorization = `Bearer ${session.token}` : t.role && (r[`X-Role`] = t.role, t.hospitalId && (r[`X-Hospital-Id`] = t.hospitalId));
+    },
+    usedDemoToken = !1;
+  if (t.role && t.role !== `bystander`) {
+    if (session?.token) r.Authorization = `Bearer ${session.token}`;else {
+      let tok = await getDemoToken(t.role, t.hospitalId);
+      r.Authorization = `Bearer ${tok.token}`, usedDemoToken = !0;
+    }
+  }
   let i = await fetch(n, {
       method: t.method ?? `GET`,
       headers: r,
       body: t.body === void 0 ? void 0 : JSON.stringify(t.body)
     }),
     a = await i.json().catch(() => ({}));
+  if (i.status === 401 && usedDemoToken && t.role && t.role !== `bystander`) {
+    let tok = await getDemoToken(t.role, t.hospitalId, !0);
+    r.Authorization = `Bearer ${tok.token}`, i = await fetch(n, {
+      method: t.method ?? `GET`,
+      headers: r,
+      body: t.body === void 0 ? void 0 : JSON.stringify(t.body)
+    }), a = await i.json().catch(() => ({}));
+  }
   if (!i.ok) {
     let e = a?.error?.message || `Request failed (${i.status})`;
     throw Error(e);
@@ -725,10 +761,11 @@ var api = {
       });
       return session = n, n;
     },
-    async getState(e) {
-      return adapterMode === `mock` ? mockAdapter.getState(e) : apiFetch(`/api/state?role=${encodeURIComponent(e)}`, {
+    async getState(e, t) {
+      return adapterMode === `mock` ? mockAdapter.getState(e) : apiFetch(`/api/state?role=${encodeURIComponent(e)}${e === `hospital` && t ? `&hospitalId=${encodeURIComponent(t)}` : ``}`, {
         method: `GET`,
-        role: e
+        role: e,
+        hospitalId: t
       });
     },
     async reset(e) {
@@ -1347,6 +1384,26 @@ function formatClockMMSS(e) {
     r = t % 60;
   return `${String(n).padStart(2, `0`)}:${String(r).padStart(2, `0`)}`;
 }
+function formatEtaSource(row, routingProvenance) {
+  let source = row?.etaSource || `seed`;
+  if (source === `measured`) {
+    let rawEngine = row?.etaEngine || routingProvenance?.engine || `OSRM driving`;
+    let engine = /OSRM/i.test(rawEngine) && /driving/i.test(rawEngine) ? `OSRM driving` : rawEngine;
+    let rawDate = row?.etaRetrievedAt || routingProvenance?.retrievedAt || ``;
+    let dateLabel = ``;
+    if (rawDate) {
+      let parsed = new Date(`${rawDate}T00:00:00Z`);
+      dateLabel = Number.isNaN(parsed.getTime()) ? rawDate : parsed.toLocaleDateString(`en-GB`, {
+        day: `numeric`,
+        month: `short`,
+        year: `numeric`,
+        timeZone: `UTC`
+      });
+    }
+    return dateLabel ? `${engine} · measured ${dateLabel}` : `${engine} · measured`;
+  }
+  return source === `none` ? `no measured drive` : `seed · simulated`;
+}
 function DispatchScreen({
   state: e,
   busy: t,
@@ -1382,7 +1439,7 @@ function DispatchScreen({
     let e = d - v.startedAt;
     C = Math.max(0, v.deadlineMs - e) * y;
   }
-  let w = h?.destinationId && !_?.blocked && !h.destinationPending ? (e?.preAlerts ?? []).find(e => e.hospitalId === h.destinationId && (e.status === `acknowledged` || e.status === `sent`)) ?? null : null,
+  let w = h?.destinationId && !_?.blocked && !h.destinationPending ? [...(e?.preAlerts ?? [])].reverse().find(e => e.hospitalId === h.destinationId && (e.status === `acknowledged` || e.status === `sent`)) ?? null : null,
     ee = h?.preAlertAck && h.destinationId && h.preAlertAck.hospitalId === h.destinationId && !_?.blocked && !h.destinationPending ? h.preAlertAck : w?.status === `acknowledged` && w.acknowledgedAt ? {
       hospitalId: w.hospitalId,
       hospitalName: w.hospitalName ?? _?.destination?.name ?? w.hospitalId,
@@ -1402,15 +1459,19 @@ function DispatchScreen({
               }(ee.acknowledgedAt)}</span>}</div> : w?.status === `sent` ? <div role="status" className="p-3 rounded-lg bg-[#eff4ff] border border-[#175cd3]/30 flex items-center gap-2 text-xs font-medium text-[#175cd3]">{<Ce className="w-4 h-4 shrink-0" />}{<span>{w.hospitalName ?? _?.destination?.name ?? `Hospital`} — pre-alert sent, waiting for acknowledgement</span>}</div> : null}{h.overrideReason && <div className="p-3 rounded-lg bg-[#fef3c7] border border-[#f59e0b]/40 text-xs text-[#92400e]">{<span className="font-semibold">Recorded override: </span>}{h.overrideReason}</div>}{<div className="pt-3 border-t border-[#e4e7ec] flex flex-wrap items-center gap-2">{e?.ambulances.map(e => {
               let n = h.ambulanceId === e.id;
               return <button type="button" disabled={t || n} onClick={() => o(e.id)} className={`px-3.5 py-2 rounded-lg text-xs font-semibold border whitespace-nowrap shrink-0 transition-colors ${n ? `bg-[#eff4ff] border-[#175cd3] text-[#175cd3] cursor-default` : `bg-white border-[#d0d5dd] text-[#344054] hover:bg-[#f9fafb]`}`}>{n ? `${e.id} assigned (ETA ${e.etaMinutes}m)` : `Assign ${e.id} (ETA ${e.etaMinutes}m)`}</button>;
-            })}</div>}</section>}{<div className="lg:col-span-2">{<CorridorMap hospitals={e?.hospitals ?? []} ambulances={e?.ambulances ?? []} incident={h} selectedHospitalId={h.destinationId} demoScale={y} />}</div>}</div>}{_ && <section className="bg-white border border-[#e4e7ec] rounded-[14px] shadow-sm overflow-hidden">{<div className="flex flex-wrap items-center justify-between gap-2 px-5 py-4 border-b border-[#e4e7ec]">{<div className="flex items-center gap-3">{<h2 className="text-base font-semibold text-[#101828]">Right Hospital Router</h2>}{_.blocked && <span className="px-2.5 py-0.5 rounded-md bg-[#d92d20] text-white text-xs font-semibold">BLOCKED</span>}</div>}{<span className="text-xs text-[#667085]">{g?.severity === `CRITICAL` ? `Hard gate: trauma surgeon + CT & data ≤6h before ranking` : `Soft gate (-35 missing surgeon/CT for SERIOUS) & data ≤6h`}</span>}</div>}{_.blocked && _.blockedReason && <div className="px-5 py-3 bg-[#fef3f2] border-b border-[#fecdca] text-sm text-[#b42318] flex items-start gap-2">{<Rt className="w-4 h-4 shrink-0 mt-0.5" />}{<span>{_.blockedReason}</span>}</div>}{<div className="overflow-x-auto">{<table className="w-full text-left border-collapse min-w-[640px]">{<thead>{<tr className="border-b border-[#e4e7ec] bg-[#f9fafb] text-xs font-semibold text-[#475467]">{<th className="py-3 px-4">Hospital</th>}{<th className="py-3 px-3 text-right">ETA</th>}{<th className="py-3 px-3 text-right">Score</th>}{<th className="py-3 px-4">Gate / reason</th>}{<th className="py-3 px-4">Breakdown</th>}</tr>}</thead>}{<tbody className="divide-y divide-[#e4e7ec] text-sm">{(_.evaluated ?? []).map(e => <tr className={e.selected ? `bg-[#ecfdf3]` : e.staleExcluded ? `bg-[#f9fafb] text-[#667085]` : `bg-white`}>{<td className="py-3 px-4 font-semibold text-[#101828]">{e.name}{<div className="text-xs font-normal text-[#667085] mt-0.5 font-mono tabular-nums">demo age {e.staleHours.toFixed(1)}h{e.staleExcluded ? ` · excluded >6h` : e.staleWarning ? ` · -25 stale` : ``}{e.pastCeiling ? ` · past the ${_?.ceiling?.minutes ?? 45}m ceiling` : ``}</div>}{e.corridorNote && <div className="text-xs font-normal text-[#b54708] mt-0.5">{e.corridorNote}</div>}{e.source && <div className="text-[11px] font-normal text-[#667085] mt-0.5">source: {e.source}</div>}</td>}{<td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">{e.etaMinutes}m</td>}{<td className="py-3 px-3 text-right font-mono tabular-nums font-bold whitespace-nowrap">{Number(e.score).toFixed(2)}</td>}{<td className="py-3 px-4">{<span className={`text-xs font-semibold ${e.selected ? `text-[#12805c]` : e.staleExcluded ? `text-[#667085]` : e.gatePass ? `text-[#344054]` : `text-[#d92d20]`}`}>{e.reason}</span>}</td>}{<td className="py-3 px-4 text-xs text-[#475467] font-mono">{e.breakdown}</td>}</tr>)}</tbody>}</table>}</div>}{<p className="px-4 py-2.5 text-xs text-[#667085] border-t border-[#e4e7ec]">Ages here are demonstration values set by the demo, not facility reports. The rule is what decides in production: past 6 hours a record is excluded before ranking, from 2 to 6 hours it carries the -25 penalty. Kalaignar's 7.5 h is that exclusion operating, and the six dated documents in data/sources.csv are the rule applied to real evidence.</p>}</section>}{(_?.blocked || v) && <section className="bg-white border border-[#e4e7ec] rounded-[14px] p-5 shadow-sm space-y-4">{<div className="flex flex-wrap items-center justify-between gap-2">{<h2 className="text-base font-semibold text-[#101828]">Blocked routing decision: manual override or escalation</h2>}{<span className="text-xs text-[#667085]">Only fresh hospitals (≤6h data) are eligible for override</span>}</div>}{<div className="space-y-1.5">{<label htmlFor="override-reason-input" className="block text-xs font-semibold text-[#344054]">Override reason (logged & labelled stabilise-then-transfer)</label>}{<input id="override-reason-input" type="text" value={p} onChange={e => m(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-[#d0d5dd] text-sm text-[#101828]" placeholder="Enter clinical or operational reason" />}</div>}{<div className="flex flex-wrap gap-2">{(_?.overrideOptions ?? []).map(e => <button type="button" disabled={t || !p.trim()} onClick={() => s(e.id, p)} className="px-4 py-2.5 rounded-lg border border-[#d0d5dd] bg-white hover:bg-[#f9fafb] text-xs font-semibold text-[#101828] disabled:opacity-50">Override → {e.name} ({e.etaMinutes}m · {e.gatePass ? `gate PASS` : `gate FAIL`})</button>)}</div>}{<div className="pt-4 border-t border-[#e4e7ec] flex flex-wrap items-center justify-between gap-3">{v ? v.status === `waiting` ? <div className="w-full flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-lg bg-[#fef3c7] border border-[#f59e0b]/40">{<div className="text-sm text-[#92400e]">{<span className="font-semibold">Waiting for district control reply · </span>}{<span className="font-mono tabular-nums font-bold">{formatClockMMSS(C)}</span>} {<span className="text-xs">demo-time deadline (auto-defaults on timeout)</span>}</div>}{<button type="button" disabled={t} onClick={u} className="px-4 py-2 rounded-lg bg-[#175cd3] text-white text-xs font-semibold hover:bg-[#154eb3]">Simulate district reply</button>}</div> : v.status === `replied` ? <div className="w-full p-3 rounded-lg bg-[#ecfdf3] border border-[#12805c]/30 text-sm text-[#0b5d42]">District control replied (simulated). Choose nearest stabilising hospital via override above.</div> : <div className="w-full p-3 rounded-lg bg-[#fef3f2] border border-[#d92d20]/30 text-sm text-[#b42318] font-medium">Escalation timed out — supervisor alarmed and auto-defaulted to nearest fresh stabilising hospital.</div> : <button type="button" disabled={t} onClick={c} className="px-4 py-2.5 rounded-lg bg-[#0b2a4a] text-white text-xs font-semibold hover:bg-[#133b66] disabled:opacity-50">Escalate to district control</button>}</div>}</section>}{<section className="bg-white border border-[#e4e7ec] rounded-[14px] p-5 shadow-sm space-y-3">{<div className="flex items-center justify-between">{<h2 className="text-base font-semibold text-[#101828]">Alerts</h2>}{<span className="text-xs text-[#667085]">Simulated · fired exactly once per incident</span>}</div>}{(e?.alerts ?? []).length === 0 ? <p className="text-sm text-[#667085]">No alerts fired yet.</p> : <div className="divide-y divide-[#e4e7ec]">{e.alerts.map((e, t) => <div className="py-2.5 text-sm text-[#344054]">{e.text}</div>)}</div>}</section>}</Fragment> : <div className="bg-white border border-[#e4e7ec] rounded-[14px] p-10 text-center space-y-4 shadow-sm">{<Tt className="w-8 h-8 text-[#667085] mx-auto" />}{<div className="space-y-1">{<h2 className="text-lg font-semibold text-[#101828]">No active incident</h2>}{<p className="text-sm text-[#475467]">Simulate a crash detection or run Replay to start the Golden Hour chain.</p>}</div>}{<button type="button" disabled={t} onClick={n} className="inline-flex items-center gap-2 px-5 py-3 rounded-lg bg-[#175cd3] text-white text-sm font-semibold hover:bg-[#154eb3] disabled:opacity-50">Simulate crash detection</button>}</div>}</div>;
+            })}</div>}</section>}{<div className="lg:col-span-2">{<CorridorMap hospitals={e?.hospitals ?? []} ambulances={e?.ambulances ?? []} incident={h} selectedHospitalId={h.destinationId} demoScale={y} />}</div>}</div>}{_ && <section className="bg-white border border-[#e4e7ec] rounded-[14px] shadow-sm overflow-hidden">{<div className="flex flex-wrap items-center justify-between gap-2 px-5 py-4 border-b border-[#e4e7ec]">{<div className="flex items-center gap-3">{<h2 className="text-base font-semibold text-[#101828]">Right Hospital Router</h2>}{_.blocked && <span className="px-2.5 py-0.5 rounded-md bg-[#d92d20] text-white text-xs font-semibold">BLOCKED</span>}</div>}{<span className="text-xs text-[#667085]">{g?.severity === `CRITICAL` ? `Hard gate: trauma surgeon + CT & data ≤6h before ranking` : `Soft gate (-35 missing surgeon/CT for SERIOUS) & data ≤6h`}</span>}</div>}{_.blocked && _.blockedReason && <div className="px-5 py-3 bg-[#fef3f2] border-b border-[#fecdca] text-sm text-[#b42318] flex items-start gap-2">{<Rt className="w-4 h-4 shrink-0 mt-0.5" />}{<span>{_.blockedReason}</span>}</div>}{<div className="overflow-x-auto">{<table className="w-full text-left border-collapse min-w-[640px]">{<thead>{<tr className="border-b border-[#e4e7ec] bg-[#f9fafb] text-xs font-semibold text-[#475467]">{<th className="py-3 px-4">Hospital</th>}{<th className="py-3 px-3 text-right">ETA</th>}{<th className="py-3 px-3 text-right">Score</th>}{<th className="py-3 px-4">Gate / reason</th>}{<th className="py-3 px-4">Breakdown</th>}</tr>}</thead>}{<tbody className="divide-y divide-[#e4e7ec] text-sm">{(_.evaluated ?? []).map(e => <tr className={e.selected ? `bg-[#ecfdf3]` : e.staleExcluded ? `bg-[#f9fafb] text-[#667085]` : `bg-white`}>{<td className="py-3 px-4 font-semibold text-[#101828]">{e.name}{<div className="text-xs font-normal text-[#667085] mt-0.5 font-mono tabular-nums">demo age {e.staleHours.toFixed(1)}h{e.staleExcluded ? ` · excluded >6h` : e.staleWarning ? ` · -25 stale` : ``}{e.pastCeiling ? ` · past the ${_?.ceiling?.minutes ?? 45}m ceiling` : ``}</div>}{e.corridorNote && <div className="text-xs font-normal text-[#b54708] mt-0.5">{e.corridorNote}</div>}{e.source && <div className="text-[11px] font-normal text-[#667085] mt-0.5">source: {e.source}</div>}</td>}{<td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap align-top"><div>{e.etaMinutes}m</div><div className="text-[11px] font-sans font-normal text-[#667085] leading-tight mt-0.5">{formatEtaSource(e, h?.routingProvenance)}</div></td>}{<td className="py-3 px-3 text-right font-mono tabular-nums font-bold whitespace-nowrap">{Number(e.score).toFixed(2)}</td>}{<td className="py-3 px-4">{<span className={`text-xs font-semibold ${e.selected ? `text-[#12805c]` : e.staleExcluded ? `text-[#667085]` : e.gatePass ? `text-[#344054]` : `text-[#d92d20]`}`}>{e.reason}</span>}</td>}{<td className="py-3 px-4 text-xs text-[#475467] font-mono">{e.breakdown}</td>}</tr>)}</tbody>}</table>}</div>}{<p className="px-4 py-2.5 text-xs text-[#667085] border-t border-[#e4e7ec]">Ages here are demonstration values set by the demo, not facility reports. The rule is what decides in production: past 6 hours a record is excluded before ranking, from 2 to 6 hours it carries the -25 penalty. Kalaignar's 7.5 h is that exclusion operating, and the six dated documents in data/sources.csv are the rule applied to real evidence.</p>}</section>}{(_?.blocked || v) && <section className="bg-white border border-[#e4e7ec] rounded-[14px] p-5 shadow-sm space-y-4">{<div className="flex flex-wrap items-center justify-between gap-2">{<h2 className="text-base font-semibold text-[#101828]">Blocked routing decision: manual override or escalation</h2>}{<span className="text-xs text-[#667085]">Only fresh hospitals (≤6h data) are eligible for override</span>}</div>}{<div className="space-y-1.5">{<label htmlFor="override-reason-input" className="block text-xs font-semibold text-[#344054]">Override reason (logged & labelled stabilise-then-transfer)</label>}{<input id="override-reason-input" type="text" value={p} onChange={e => m(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-[#d0d5dd] text-sm text-[#101828]" placeholder="Enter clinical or operational reason" />}</div>}{<div className="flex flex-wrap gap-2">{(_?.overrideOptions ?? []).map(e => <button type="button" disabled={t || !p.trim()} onClick={() => s(e.id, p)} className="px-4 py-2.5 rounded-lg border border-[#d0d5dd] bg-white hover:bg-[#f9fafb] text-xs font-semibold text-[#101828] disabled:opacity-50">Override → {e.name} ({e.etaMinutes}m · {e.gatePass ? `gate PASS` : `gate FAIL`})</button>)}</div>}{<div className="pt-4 border-t border-[#e4e7ec] flex flex-wrap items-center justify-between gap-3">{v ? v.status === `waiting` ? <div className="w-full flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-lg bg-[#fef3c7] border border-[#f59e0b]/40">{<div className="text-sm text-[#92400e]">{<span className="font-semibold">Waiting for district control reply · </span>}{<span className="font-mono tabular-nums font-bold">{formatClockMMSS(C)}</span>} {<span className="text-xs">demo-time deadline (auto-defaults on timeout)</span>}</div>}{<button type="button" disabled={t} onClick={u} className="px-4 py-2 rounded-lg bg-[#175cd3] text-white text-xs font-semibold hover:bg-[#154eb3]">Simulate district reply</button>}</div> : v.status === `replied` ? <div className="w-full p-3 rounded-lg bg-[#ecfdf3] border border-[#12805c]/30 text-sm text-[#0b5d42]">District control replied (simulated). Choose nearest stabilising hospital via override above.</div> : <div className="w-full p-3 rounded-lg bg-[#fef3f2] border border-[#d92d20]/30 text-sm text-[#b42318] font-medium">Escalation timed out — supervisor alarmed and auto-defaulted to nearest fresh stabilising hospital.</div> : <button type="button" disabled={t} onClick={c} className="px-4 py-2.5 rounded-lg bg-[#0b2a4a] text-white text-xs font-semibold hover:bg-[#133b66] disabled:opacity-50">Escalate to district control</button>}</div>}</section>}{<section className="bg-white border border-[#e4e7ec] rounded-[14px] p-5 shadow-sm space-y-3">{<div className="flex items-center justify-between">{<h2 className="text-base font-semibold text-[#101828]">Alerts</h2>}{<span className="text-xs text-[#667085]">Simulated · fired exactly once per incident</span>}</div>}{(e?.alerts ?? []).length === 0 ? <p className="text-sm text-[#667085]">No alerts fired yet.</p> : <div className="divide-y divide-[#e4e7ec]">{e.alerts.map((e, t) => <div className="py-2.5 text-sm text-[#344054]">{e.text}</div>)}</div>}</section>}</Fragment> : <div className="bg-white border border-[#e4e7ec] rounded-[14px] p-10 text-center space-y-4 shadow-sm">{<Tt className="w-8 h-8 text-[#667085] mx-auto" />}{<div className="space-y-1">{<h2 className="text-lg font-semibold text-[#101828]">No active incident</h2>}{<p className="text-sm text-[#475467]">Simulate a crash detection or run Replay to start the Golden Hour chain.</p>}</div>}{<button type="button" disabled={t} onClick={n} className="inline-flex items-center gap-2 px-5 py-3 rounded-lg bg-[#175cd3] text-white text-sm font-semibold hover:bg-[#154eb3] disabled:opacity-50">Simulate crash detection</button>}</div>}</div>;
 }
 function HospitalScreen({
   state: e,
   busy: t,
+  selectedHospitalId: selectedId,
+  onSelectHospital: onSelectHospital,
   onUpdateCapability: n,
   onAcknowledgePreAlert: r
 }) {
-  let [i, a] = React.useState(`arogya`),
+  let [localId, setLocalId] = React.useState(`arogya`),
+    i = selectedId ?? localId,
+    a = onSelectHospital ?? setLocalId,
     o = e?.hospitals ?? [],
     s = o.find(e => e.id === i) ?? o[0];
   if (!s) return <div className="max-w-[1100px] mx-auto px-4 sm:px-6 py-8">{<div className="bg-white border border-[#e4e7ec] rounded-[14px] p-8 text-center text-sm text-[#475467]">Loading hospital console...</div>}</div>;
@@ -1419,8 +1480,8 @@ function HospitalScreen({
     f = u > 6,
     p = u > 2 && u <= 6,
     m = (e?.preAlerts ?? []).filter(e => e.hospitalId === s.id),
-    g = m.find(e => e.status === `sent` || e.status === `acknowledged`),
-    _ = m.find(e => e.status === `cancelled`);
+    g = [...m].reverse().find(e => e.status === `sent` || e.status === `acknowledged`),
+    _ = m.some(e => e.status === `cancelled`);
   function v(e, t) {
     if (!s?.bloodStock) return;
     let r = Math.max(0, (s.bloodStock[e] ?? 0) + t);
@@ -1445,9 +1506,10 @@ function HospitalScreen({
                 ventilators: Math.max(0, s.ventilators - 1)
               })} aria-label="Decrease ventilators" className="w-8 h-8 rounded-lg border border-[#d0d5dd] flex items-center justify-center hover:bg-[#f9fafb] disabled:opacity-40">{<M className="w-4 h-4" />}</button>}{<button type="button" disabled={t} onClick={() => n(s.id, {
                 ventilators: s.ventilators + 1
-              })} aria-label="Increase ventilators" className="w-8 h-8 rounded-lg border border-[#d0d5dd] flex items-center justify-center hover:bg-[#f9fafb] disabled:opacity-40">{<Ee className="w-4 h-4" />}</button>}</div>}</div>}</div>}{<div className="space-y-2.5">{<div className="text-xs font-semibold text-[#344054]">Blood stock per group (units){s.bloodStockPublished === false && <span className="ml-1.5 font-normal text-[#b54708]">· not published by this facility, so the zeros below are the demo blank slate and not a stock count</span>}</div>}{<div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">{d.map(e => {
-              let n = s.bloodStock?.[e] ?? 0;
-              return <div className="p-2.5 rounded-lg border border-[#e4e7ec] flex flex-col gap-2">{<div className="flex items-center justify-between">{<span className="text-xs font-bold font-mono text-[#101828]">{e}</span>}{<span className="text-sm font-bold font-mono tabular-nums text-[#101828]">{n}</span>}</div>}{<div className="flex items-center gap-1">{<button type="button" disabled={t || n <= 0} onClick={() => v(e, -1)} aria-label={`Decrease ${e} units`} className="flex-1 h-7 rounded border border-[#d0d5dd] flex items-center justify-center hover:bg-[#f9fafb] disabled:opacity-40">{<M className="w-3.5 h-3.5" />}</button>}{<button type="button" disabled={t} onClick={() => v(e, 1)} aria-label={`Increase ${e} units`} className="flex-1 h-7 rounded border border-[#d0d5dd] flex items-center justify-center hover:bg-[#f9fafb] disabled:opacity-40">{<Ee className="w-3.5 h-3.5" />}</button>}</div>}</div>;
+              })} aria-label="Increase ventilators" className="w-8 h-8 rounded-lg border border-[#d0d5dd] flex items-center justify-center hover:bg-[#f9fafb] disabled:opacity-40">{<Ee className="w-4 h-4" />}</button>}</div>}</div>}</div>}{<div className="space-y-2.5">{<div className="text-xs font-semibold text-[#344054]">Blood stock per group (units){s.bloodStock ? s.bloodStockPublished === false && <span className="ml-1.5 font-normal text-[#b54708]">· not published by this facility, so the zeros below are the demo blank slate and not a stock count</span> : <span className="ml-1.5 font-normal text-[#667085]">· private to that hospital</span>}</div>}{<div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">{d.map(e => {
+              let hasStock = Boolean(s.bloodStock),
+                n = hasStock ? (s.bloodStock[e] ?? 0) : null;
+              return <div className="p-2.5 rounded-lg border border-[#e4e7ec] flex flex-col gap-2">{<div className="flex items-center justify-between">{<span className="text-xs font-bold font-mono text-[#101828]">{e}</span>}{<span className="text-sm font-bold font-mono tabular-nums text-[#101828]">{hasStock ? n : `—`}</span>}</div>}{<div className="flex items-center gap-1">{<button type="button" disabled={t || !hasStock || n <= 0} onClick={() => v(e, -1)} aria-label={`Decrease ${e} units`} className="flex-1 h-7 rounded border border-[#d0d5dd] flex items-center justify-center hover:bg-[#f9fafb] disabled:opacity-40">{<M className="w-3.5 h-3.5" />}</button>}{<button type="button" disabled={t || !hasStock} onClick={() => v(e, 1)} aria-label={`Increase ${e} units`} className="flex-1 h-7 rounded border border-[#d0d5dd] flex items-center justify-center hover:bg-[#f9fafb] disabled:opacity-40">{<Ee className="w-3.5 h-3.5" />}</button>}</div>}</div>;
             })}</div>}</div>}{<p className="text-xs text-[#667085]">Any capability or blood stock edit resets freshness to now and immediately re-runs the router for the active incident.</p>}</section>}</div>}</div>;
 }
 function AdminScreen({
@@ -1529,10 +1591,16 @@ function App() {
     [f, p] = React.useState(() => getAdapterMode()),
     [m, h] = React.useState(!1),
     [g, _] = React.useState(() => getSession()),
+    [selectedHospitalId, setSelectedHospitalId] = React.useState(`arogya`),
+    autoReplayedRef = React.useRef(!1),
+    manualResetRef = React.useRef(!1),
     v = (e = t.screen) === `qr` ? `bystander` : e === `hospital` ? `hospital` : e === `admin` ? `admin` : `dispatch`,
     y = React.useCallback(e => {
       window.location.hash = e, n(parseRoute(e)), d(null);
     }, []);
+  React.useEffect(() => {
+    g?.hospitalId && setSelectedHospitalId(g.hospitalId);
+  }, [g]);
   React.useEffect(() => {
     let e = () => {
       n(parseRoute(window.location.hash)), d(null);
@@ -1542,14 +1610,14 @@ function App() {
   let b = React.useCallback(async (e = !1) => {
     e || o(!0);
     try {
-      let t = await api.getState(v);
+      let t = await api.getState(v, v === `hospital` ? selectedHospitalId : void 0);
       i(t), e || d(null);
     } catch (t) {
       e || d(t instanceof Error ? t.message : `Unable to load state.`);
     } finally {
       e || o(!1);
     }
-  }, [v]);
+  }, [v, selectedHospitalId]);
   React.useEffect(() => {
     b(!1);
   }, [b, f, g]), React.useEffect(() => {
@@ -1569,12 +1637,12 @@ function App() {
       c(!1);
     }
   }
-  async function S() {
+  let S = React.useCallback(async () => {
     c(!0), d(null);
     try {
       await api.reset(`dispatch`);
       let created = await api.createIncident(`demo-tn-048`, `bystander`);
-      let e = await api.submitTriage({
+      await api.submitTriage({
         token: created?.incident?.qrToken,
         eye: 3,
         verbal: 1,
@@ -1585,7 +1653,7 @@ function App() {
         noHelmetOrSeatbelt: !0,
         guideStepsDone: 2
       }, `bystander`);
-      i(e), y(`#/dispatch`);
+      y(`#/dispatch`);
       let t = await api.getState(`dispatch`);
       i(t);
     } catch (e) {
@@ -1593,7 +1661,13 @@ function App() {
     } finally {
       c(!1);
     }
-  }
+  }, [y]);
+  React.useEffect(() => {
+    if (t.screen === `dispatch` && !a && !s && !u && r && !r.incident && !autoReplayedRef.current && !manualResetRef.current) {
+      autoReplayedRef.current = !0;
+      S();
+    }
+  }, [t.screen, a, s, u, r, S]);
   async function C() {
     c(!0), d(null);
     try {
@@ -1622,7 +1696,7 @@ function App() {
     }
   }
   async function w() {
-    await x(() => api.reset(t.screen === `admin` ? `admin` : `dispatch`));
+    manualResetRef.current = !0, autoReplayedRef.current = !0, await x(() => api.reset(t.screen === `admin` ? `admin` : `dispatch`));
   }
   if (t.screen === `qr`) return <Fragment>{u && <div className="max-w-[560px] mx-auto px-4 pt-3">{<div className="p-3 rounded-lg bg-[#fef3f2] border border-[#fecdca] text-sm text-[#b42318]">{u}</div>}</div>}{<BystanderScreen token={t.token} state={r} busy={s} onStartIncident={e => x(() => api.createIncident(e, `bystander`))} onSubmitTriage={e => x(() => api.submitTriage({ ...e, token: r?.incident?.qrToken ?? t.token }, `bystander`))} />}</Fragment>;
   let ee = [{
@@ -1657,12 +1731,12 @@ function App() {
         });
       }} onReplayDemo={S} onReplayBlocked={C} onReset={w} onNavigate={y} />}{t.screen === `dispatch` && <DispatchScreen state={r} busy={s} onSimulateCrash={async function () {
         await x(() => api.createIncident(`demo-tn-048`, `dispatch`));
-      }} onReplayDemo={S} onReplayBlocked={C} onReset={w} onAssignAmbulance={e => x(() => api.assignAmbulance(e, `dispatch`))} onOverride={(e, t) => x(() => api.overrideDestination(e, t, `dispatch`))} onEscalate={() => x(() => api.escalate(`dispatch`))} onReplyEscalation={() => x(() => api.replyEscalation(`dispatch`))} />}{t.screen === `hospital` && <HospitalScreen state={r} busy={s} onUpdateCapability={(e, t) => x(() => api.updateHospitalCapability(e, t, `hospital`))} onAcknowledgePreAlert={e => x(() => api.acknowledgePreAlert(e, `hospital`))} />}{t.screen === `admin` && <AdminScreen state={r} adapterMode={f} busy={s} onSwitchAdapter={async function (e) {
+      }} onReplayDemo={S} onReplayBlocked={C} onReset={w} onAssignAmbulance={e => x(() => api.assignAmbulance(e, `dispatch`))} onOverride={(e, t) => x(() => api.overrideDestination(e, t, `dispatch`))} onEscalate={() => x(() => api.escalate(`dispatch`))} onReplyEscalation={() => x(() => api.replyEscalation(`dispatch`))} />}{t.screen === `hospital` && <HospitalScreen state={r} busy={s} selectedHospitalId={selectedHospitalId} onSelectHospital={setSelectedHospitalId} onUpdateCapability={(e, t) => x(() => api.updateHospitalCapability(e, t, `hospital`))} onAcknowledgePreAlert={e => x(() => api.acknowledgePreAlert(e, `hospital`))} />}{t.screen === `admin` && <AdminScreen state={r} adapterMode={f} busy={s} onSwitchAdapter={async function (e) {
         (function (e) {
           adapterMode = e;
         })(e), p(e), d(null), o(!0);
         try {
-          let e = await api.getState(v);
+          let e = await api.getState(v, v === `hospital` ? selectedHospitalId : void 0);
           i(e);
         } catch (e) {
           d(e instanceof Error ? e.message : `Failed to switch adapter.`);

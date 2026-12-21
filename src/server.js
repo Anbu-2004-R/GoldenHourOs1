@@ -1,11 +1,14 @@
 'use strict';
 const { createSessionServer } = require('./sessions');
 
-const PORT = Number(process.env.PORT || 4000);
-const demo = createSessionServer();
+const PORT = Number(process.env.PORT || 3000);
+const HOST = process.env.HOST || '0.0.0.0';
+// Forged X-Role headers are always disabled in server runtime; the demo UI uses /auth/demo JWTs.
+const allowDemoRoleHeader = false;
+const demo = createSessionServer({ appOpts: { allowDemoRoleHeader } });
 
-const server = demo.app.listen(PORT, () => {
-  console.log(`Golden Hour OS backend listening on port ${PORT} (node ${process.version}, session isolation ${demo.isolation ? 'on' : 'off'})`);
+const server = demo.app.listen(PORT, HOST, () => {
+  console.log(`Golden Hour OS backend listening on ${HOST}:${PORT} (node ${process.version}, session isolation ${demo.isolation ? 'on' : 'off'})`);
 });
 
 // Rule 7: the escalation deadline must fire even when no client is polling. With one

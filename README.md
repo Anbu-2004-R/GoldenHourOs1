@@ -1,4 +1,4 @@
-**Live demo: https://golden-hour-os-hywk.onrender.com** — press **Replay** on the Dispatch screen first; the app opens on an empty Dispatch screen, and the Hospital console and Admin views read the incident Replay loads.
+**Live demo: https://golden-hour-os-hywk.onrender.com** — Dispatch auto-replays the worked scenario once on first load (and **Replay** / **Reset** remain available); the Hospital console and Admin views read that same incident.
 
 # Golden Hour OS — backend (and the page it serves)
 
@@ -61,16 +61,22 @@ audit log with a timestamp.
 
 ## Replay results
 
-The app's worked scenario is one synthetic incident at NH-48 km 112, with the four real
-facilities and their sourced capability rows. Press **Replay** on the Dispatch screen. The
-gate selects CMC Vellore Ranipet at the seeded 14 minutes, the only row whose surgeon and CT
-are both evidenced; Sriperumbudur is nearest at the seeded 8 minutes and fails the gate on
-both fields, Kalaignar fails on the surgeon row, and Walajah is excluded because the demo
-stamps its row 7.5 hours old.
+The app's worked scenario is one synthetic incident at NH-48, Walajah toll plaza, routed against
+the four facilities using the real measured OSRM driving ETAs in `data/routing/demo-corridor.csv`:
 
-A distance-only rule would send that patient to Sriperumbudur, the nearest facility. This is a
-replay on the seeded capability rows and the seed's fixed minutes, not a field measurement and
-not a road-time comparison; the road-time comparison is the corridor run below.
+- **CMC Vellore Ranipet Campus** (`arogya`): **20.9 min** (20.5 km) — **selected**, the only
+  facility whose trauma surgeon and CT are both evidenced and current.
+- **Government Head Quarters Hospital Walajah** (`district`): **4.4 min** (5.3 km) — **nearest**
+  facility; excluded by the 7.5h-old stale demo row in the fixture baseline (and fails the gate
+  on unverified trauma surgery in the sourced seed, where Kalaignar carries the 7.5h stale row).
+- **Government Hospital Sriperumbudur** (`metro`): **48.7 min** (64.3 km) — fails the gate on
+  unverified trauma surgeon and CT (and exceeds the 45-minute CRITICAL ETA ceiling).
+- **Kalaignar Centenary Super Speciality Hospital** (`city`): **76.9 min** (98.4 km) — excluded
+  by the 7.5h-old stale demo row (>6h) and unverified trauma surgeon (and exceeds the 45-minute ceiling).
+
+A distance-only rule would pick Walajah (4.4 min), the nearest facility, rather than CMC Vellore
+Ranipet (20.9 min). Dispatch auto-runs this replay once when opened on an empty session, and
+**Replay** re-runs it at any time; the full 120-point corridor analysis follows below.
 
 ## Corridor run: real road times, seeded capability
 
@@ -137,9 +143,9 @@ node scripts/transfer_arm.js          # nearest-then-transfer vs direct -> data/
 
 ## Demo and pitch links
 
-- Repository (source of this README): https://github.com/aswinudhayasivam-create/golden-hour-os
+- Repository (source of this README): https://github.com/Anbu-2004-R/GoldenHourOs1
 - Live demo (Render, free tier: the first load after idle takes about 30 seconds): https://golden-hour-os-hywk.onrender.com
-  - On the Dispatch screen press **Replay** to load the worked scenario. The Hospital console and Admin views read that same incident, so open them after it; sign in with a demo login below if you want the JWT path instead of the demo header.
+  - Dispatch opens ready by auto-replaying the worked scenario once on an empty session (**Replay** and **Reset** remain available). The Hospital console and Admin views read that same incident, and the demo UI mints scoped JWTs via `POST /auth/demo` (or you can sign in manually with the demo logins below).
 - Demo video, 2:21, 1920x1080, narrated, with burned-in captions so it also reads with sound off: `golden-hour-os-demo-v5.mp4`, linked from the submission entry (sha256 8697d33de9a70c919ef1145bff76429e1b017c4877e6b67492e253d1822fb88f). An earlier silent 1:58 cut exists and should not be used; it shows the old build with the fixture hospitals.
 - Pitch deck, 13 slides: `WizTech_GoldenHourOS_PitchDeck_v5.pdf` and `.pptx`, in this folder. This is the current deck.
 - Idea submission deck, the earlier round, unchanged: https://drive.google.com/file/d/1ZqK2RxZuqT7qDwjlyob2B0YdkIOl24Tp/view
@@ -157,13 +163,13 @@ backend in this repository was built to the team's master specification.
 
 ```bash
 npm install
-npm test              # 42 tests: Section 17 checkboxes as automated tests, plus exact-boundary guards
-npm start             # http://localhost:4000  (app + API on the same origin)
+npm test              # 55 tests: Section 17 checkboxes, boundary guards, auth/role walls, and bystander privacy
+npm start             # http://localhost:3000  (app + API on the same origin)
 ```
 
 Environment (see `.env.example`): `PORT`, `JWT_SECRET`, `ALLOW_DEMO_ROLE_HEADER`,
-`ESCALATION_DEADLINE_MS`, `DB_PATH`. Defaults are demo-safe; set a real `JWT_SECRET`
-and `ALLOW_DEMO_ROLE_HEADER=false` for anything real.
+`ESCALATION_DEADLINE_MS`, `DB_PATH`. `ALLOW_DEMO_ROLE_HEADER` defaults to `false` in
+`src/server.js` and `render.yaml`; set a real `JWT_SECRET` for anything in production.
 
 ## What is served
 
@@ -179,12 +185,13 @@ The canonical submission is the team's build at `/` (`public/team/`); `/app/` is
 page, kept for the fixture replay and not part of the demo path. Both mounts answer the
 same contract, so a judge can call either.
 
-`ALLOW_DEMO_ROLE_HEADER=true` is set only so the no-login demo works on the free tier;
-with it off, every staff call needs a JWT and the bystander page still works.
+`ALLOW_DEMO_ROLE_HEADER=false` is enforced in production (`render.yaml`) and by default in
+`src/server.js`: forged `X-Role` headers are rejected (`403`), and the bystander page still works
+with bystander-only responses.
 
-`GET /api/health` and `GET /health` both answer. The team's client sends `X-Role`
-(plus `X-Hospital-Id` for the hospital role) and `Authorization: Bearer` when it has
-signed in; both are honoured.
+`GET /api/health` and `GET /health` both answer. The team's client obtains a scoped JWT via
+`POST /api/auth/demo` (for the no-login demo) or `POST /api/auth/login` and sends
+`Authorization: Bearer <token>`.
 
 ## Fixtures for our page
 
@@ -202,8 +209,8 @@ after any change to the API or the seed.
 | admin | `GoldenHour!Admin1` | admin |
 
 Passwords live here only; change them before any real deployment. With
-`ALLOW_DEMO_ROLE_HEADER=true` the page's `X-Role` header is accepted so the no-login
-demo works; set it to `false` and unauthenticated staff calls return 403.
+`ALLOW_DEMO_ROLE_HEADER=false`, forged `X-Role` headers return 403 and unauthenticated staff
+calls require a valid JWT from `POST /auth/login` or `POST /auth/demo`.
 
 ## Demo status on the deployed instance
 
@@ -280,11 +287,11 @@ the deploy settings:
 | health check path | `/health` |
 | `NODE_VERSION` | `22.24.0` |
 | `JWT_SECRET` | generated by Render |
-| `ALLOW_DEMO_ROLE_HEADER` | `true` (demo bridge for the no-login page; `false` in production) |
+| `ALLOW_DEMO_ROLE_HEADER` | `false` (forged `X-Role` headers rejected; demo UI uses `/auth/demo` JWTs) |
 | `ESCALATION_DEADLINE_MS` | `20000` (10 demo-minutes at the page's x30 clock) |
 | `DB_PATH` | `/tmp/golden-hour.db` |
 
-Steps: this folder is the repository `aswinudhayasivam-create/golden-hour-os`, so in Render
+Steps: this folder is the repository `Anbu-2004-R/GoldenHourOs1`, so in Render
 choose **New → Blueprint** and pick that repo (or a Web Service with the settings above).
 Free tier has no persistent disk, so the SQLite file is rebuilt from the seed on every
 restart, and the service sleeps after about 15 minutes idle: open the URL once before a
@@ -368,4 +375,4 @@ npm install
 npm run build     # writes ../public/team
 ```
 
-The API client lives in the same module: every staff call sends the demo role header or a JWT, the bystander triage post carries the QR sticker token, and the Admin screen can switch to a local mock adapter for offline demos.
+The API client lives in the same module: every staff call carries a scoped `Authorization: Bearer` JWT from `/api/auth/demo` or `/api/auth/login` (never `X-Role`), the bystander triage post carries the QR sticker token, and the Admin screen can switch to a local mock adapter for offline demos.

@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS incidents (
   blood_group         TEXT,
   status              TEXT NOT NULL,
   ambulance_id        TEXT,
+  ambulance_dispatched_at INTEGER,
   destination_id      TEXT,
   destination_pending INTEGER NOT NULL DEFAULT 0,
   guide_steps_done    INTEGER NOT NULL DEFAULT 0,
@@ -103,6 +104,7 @@ CREATE TABLE IF NOT EXISTS pre_alerts (
   how         TEXT NOT NULL,
   status      TEXT NOT NULL,
   at          INTEGER NOT NULL,
+  acknowledged_at INTEGER,
   atmist      TEXT NOT NULL
 );
 

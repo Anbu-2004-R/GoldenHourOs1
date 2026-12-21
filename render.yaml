@@ -12,7 +12,7 @@ services:
       - key: JWT_SECRET
         generateValue: true
       - key: ALLOW_DEMO_ROLE_HEADER
-        value: "true"          # demo bridge for the no-login UI; false in production
+        value: "false"         # forged X-Role headers are rejected; the demo UI uses /auth/demo JWTs
       - key: ESCALATION_DEADLINE_MS
         value: "20000"
       - key: DB_PATH

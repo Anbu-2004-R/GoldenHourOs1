@@ -329,7 +329,7 @@ function buildAtmist({ incident, triage, destination, etaMinutes, now = Date.now
     bloodGroup: incident.bloodGroup
       ? `${incident.bloodGroup} (assumed for this demo, not measured)`
       : 'Not known',
-    allergyWarning: 'None recorded (this demo has no Medical ID)',
+    allergyWarning: 'Not known (no Medical ID in this demo)',
     // Every field above that is not a measurement says so here, so a receiving team
     // reading the card cannot mistake a seeded or assumed value for a reported one.
     provenance: {

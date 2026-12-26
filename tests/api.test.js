@@ -1,6 +1,8 @@
 'use strict';
 const { test, after } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const { createApp } = require('../src/app');
 
 const OPEN_SERVERS = [];
@@ -1267,3 +1269,183 @@ test('CRITICAL hard-gate and 45m ETA ceiling apply when live OSRM ETAs arrive af
   assert.equal(afterOv.preAlerts[1].atmist.etaMinutes, 45);
   await env.close();
 });
+
+// ---------------------------------------------------------------------------
+// Security hardening: CORS allowlist, IP rate limiting, headers, body limits
+// ---------------------------------------------------------------------------
+test('CORS: allows no-origin, same-origin, and CORS_ORIGINS; rejects disallowed and null origins', async () => {
+  const env = await boot({ corsOrigins: 'https://partner.example.org, https://dispatch.example.org/' });
+
+  // No Origin header (health check / server-to-server) succeeds.
+  const noOrigin = await fetch(`${env.base}/health`);
+  assert.equal(noOrigin.status, 200);
+  assert.equal(noOrigin.headers.get('access-control-allow-origin'), null);
+
+  // Same-origin succeeds and echoes origin.
+  const sameOrigin = await fetch(`${env.base}/health`, { headers: { Origin: env.base } });
+  assert.equal(sameOrigin.status, 200);
+  assert.equal(sameOrigin.headers.get('access-control-allow-origin'), env.base);
+  assert.equal(sameOrigin.headers.get('vary'), 'Origin');
+
+  // Allowlisted origin succeeds (including OPTIONS preflight).
+  const allowed = await fetch(`${env.base}/api/health`, { headers: { Origin: 'https://partner.example.org' } });
+  assert.equal(allowed.status, 200);
+  assert.equal(allowed.headers.get('access-control-allow-origin'), 'https://partner.example.org');
+
+  const preflight = await fetch(`${env.base}/api/auth/demo`, {
+    method: 'OPTIONS',
+    headers: { Origin: 'https://dispatch.example.org', 'Access-Control-Request-Method': 'POST' }
+  });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('access-control-allow-origin'), 'https://dispatch.example.org');
+
+  // Disallowed origin rejected with JSON error and no ACAO header.
+  const evil = await fetch(`${env.base}/api/health`, { headers: { Origin: 'https://evil.example.net' } });
+  assert.equal(evil.status, 403);
+  assert.equal(evil.headers.get('access-control-allow-origin'), null);
+  const evilBody = await evil.json();
+  assert.equal(evilBody.error.code, 'CORS_FORBIDDEN');
+  assert.equal(typeof evilBody.error.message, 'string');
+
+  // Opaque "null" origin rejected.
+  const nullOrigin = await fetch(`${env.base}/health`, { headers: { Origin: 'null' } });
+  assert.equal(nullOrigin.status, 403);
+  assert.equal(nullOrigin.headers.get('access-control-allow-origin'), null);
+  await env.close();
+});
+
+test('rate limit: login and demo-token share 20 req/IP/15m limit and return 429 with Retry-After', async () => {
+  const env = await boot({ allowDemoRoleHeader: false });
+  for (let i = 0; i < 10; i += 1) {
+    const d = await env.call('POST', '/auth/demo', { body: { role: 'dispatch' } });
+    assert.equal(d.status, 200, `demo call ${i + 1} should succeed`);
+  }
+  for (let i = 0; i < 10; i += 1) {
+    const l = await env.call('POST', '/auth/login', { body: { username: 'dispatch', password: 'wrong' } });
+    assert.equal(l.status, 401, `login call ${i + 1} should return 401 before limit`);
+  }
+  const limitedRes = await fetch(`${env.base}/api/auth/demo`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ role: 'dispatch' })
+  });
+  assert.equal(limitedRes.status, 429);
+  const retryAfter = Number(limitedRes.headers.get('retry-after'));
+  assert.ok(Number.isFinite(retryAfter) && retryAfter >= 1 && retryAfter <= 900, 'Retry-After header is set in seconds');
+  const limitedBody = await limitedRes.json();
+  assert.equal(limitedBody.error.code, 'RATE_LIMITED');
+  assert.equal(typeof limitedBody.error.message, 'string');
+  await env.close();
+});
+
+test('rate limit: incident creation and location updates share 120 req/IP/15m limit and return 429 with Retry-After', async () => {
+  const env = await boot({ osrmFetch: async () => ({ ok: false, status: 503, async json() { return {}; } }) });
+  const created = await env.call('POST', '/incidents', {
+    body: { token: 'rate-loc-01', locationSource: 'manual', locationStatus: 'pending' }
+  });
+  assert.equal(created.status, 201);
+  for (let i = 0; i < 119; i += 1) {
+    const upd = await env.call('PATCH', '/incidents/current/location', {
+      body: { token: 'rate-loc-01', manualLandmark: `Landmark ${i}`, locationSource: 'manual' }
+    });
+    assert.equal(upd.status, 200, `location update ${i + 1} should succeed`);
+  }
+  const limitedRes = await fetch(`${env.base}/api/incidents/current/location`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token: 'rate-loc-01', manualLandmark: 'One too many', locationSource: 'manual' })
+  });
+  assert.equal(limitedRes.status, 429);
+  const retryAfter = Number(limitedRes.headers.get('retry-after'));
+  assert.ok(Number.isFinite(retryAfter) && retryAfter >= 1 && retryAfter <= 900);
+  const body = await limitedRes.json();
+  assert.equal(body.error.code, 'RATE_LIMITED');
+  await env.close();
+});
+
+test('security headers are present on API, HTML, and asset responses with no frame-blocking headers', async () => {
+  const env = await boot();
+  const assetFiles = fs.readdirSync(path.join(__dirname, '..', 'public', 'team', 'assets'));
+  const jsFile = assetFiles.find((f) => f.endsWith('.js'));
+  const cssFile = assetFiles.find((f) => f.endsWith('.css'));
+  assert.ok(jsFile && cssFile, 'built JS and CSS assets exist');
+
+  for (const p of ['/health', '/api/health', '/', '/qr/demo-tn-048', '/dispatch', `/assets/${jsFile}`, `/assets/${cssFile}`]) {
+    const res = await fetch(`${env.base}${p}`);
+    assert.equal(res.status, 200, `${p}: status 200`);
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff', `${p}: nosniff`);
+    assert.equal(res.headers.get('referrer-policy'), 'no-referrer', `${p}: no-referrer`);
+    assert.equal(res.headers.get('x-frame-options'), null, `${p}: X-Frame-Options absent`);
+    assert.equal(res.headers.get('content-security-policy'), null, `${p}: Content-Security-Policy absent`);
+    assert.equal(res.headers.get('x-powered-by'), null, `${p}: x-powered-by removed`);
+    const pp = res.headers.get('permissions-policy') || '';
+    assert.match(pp, /geolocation=\(self\)/, `${p}: geolocation allowed for self`);
+    assert.match(pp, /camera=\(\)/, `${p}: camera disabled`);
+    assert.match(pp, /microphone=\(\)/, `${p}: microphone disabled`);
+  }
+
+  // Static module assets still load if a reverse proxy rewrites Host relative to Origin,
+  // while API endpoints continue to reject disallowed origins with 403.
+  const assetCross = await fetch(`${env.base}/assets/${jsFile}`, {
+    headers: { Origin: 'https://preview-host.example.test' }
+  });
+  assert.equal(assetCross.status, 200, 'public JS asset is not blocked by CORS');
+  await env.close();
+});
+
+test('oversized and malformed JSON return safe JSON errors, and audit logs omit GPS coordinates and secrets', async () => {
+  const env = await boot({
+    allowDemoRoleHeader: false,
+    osrmFetch: async () => ({ ok: false, status: 503, async json() { return {}; } })
+  });
+
+  // Oversized JSON (>100kb) returns 413 BODY_TOO_LARGE without stack trace.
+  const huge = JSON.stringify({ manualLandmark: 'A'.repeat(110 * 1024) });
+  const bigRes = await fetch(`${env.base}/api/incidents`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: huge
+  });
+  assert.equal(bigRes.status, 413);
+  const bigBody = await bigRes.json();
+  assert.equal(bigBody.error.code, 'BODY_TOO_LARGE');
+  assert.equal('stack' in bigBody, false);
+  assert.equal('stack' in bigBody.error, false);
+
+  // Malformed JSON returns 400 BAD_JSON without stack trace.
+  const badRes = await fetch(`${env.base}/api/incidents`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{"latitude": 13.0,'
+  });
+  assert.equal(badRes.status, 400);
+  const badBody = await badRes.json();
+  assert.equal(badBody.error.code, 'BAD_JSON');
+  assert.equal('stack' in badBody, false);
+  assert.equal('stack' in badBody.error, false);
+
+  // Login failure with non-string username returns 400; audit log never stores passwords or exact GPS coords.
+  const nonStr = await env.call('POST', '/auth/login', { body: { username: { $gt: '' }, password: 'secret-password-value' } });
+  assert.equal(nonStr.status, 400);
+  await env.call('POST', '/auth/login', { body: { username: 'dispatch', password: 'wrong-secret-password' } });
+
+  const gpsInc = await env.call('POST', '/incidents', {
+    body: { token: 'audit-priv-01', latitude: 13.08268, longitude: 80.27072, accuracy: 22, timestamp: Date.now() }
+  });
+  assert.equal(gpsInc.status, 201);
+  await env.call('PATCH', '/incidents/current/location', {
+    body: { token: 'audit-priv-01', latitude: 13.08291, longitude: 80.27115, accuracy: 18, timestamp: Date.now() }
+  });
+  await env.app.locals.waitForPendingEtas();
+
+  const dispAuth = await env.call('POST', '/auth/demo', { body: { role: 'dispatch' } });
+  const state = (await env.call('GET', '/state?role=dispatch', { token: dispAuth.body.token })).body;
+  const logText = JSON.stringify(state.apiLog);
+  assert.equal(logText.includes('wrong-secret-password'), false, 'password never in audit log');
+  assert.equal(logText.includes('13.08268'), false, 'exact latitude never in audit log');
+  assert.equal(logText.includes('80.27072'), false, 'exact longitude never in audit log');
+  assert.equal(logText.includes('13.08291'), false, 'updated latitude never in audit log');
+  assert.equal(logText.includes('80.27115'), false, 'updated longitude never in audit log');
+  await env.close();
+});
+

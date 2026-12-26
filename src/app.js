@@ -5,11 +5,11 @@ const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
 const express = require('express');
-const cors = require('cors');
 const { openDb, reset: resetDb, ensureSeed, SEED_HOSPITALS, SEED_HOSPITAL_META, DEMO_FRESHNESS } = require('./db');
 const L = require('./logic');
 const geo = require('./geo');
 const { hashPassword, verifyPassword, signToken, verifyToken } = require('./auth');
+const { applySecurityHeaders, createCorsMiddleware, createRateLimiters } = require('./security');
 
 const ROLES = ['bystander', 'dispatch', 'hospital', 'admin'];
 const EPHEMERAL_JWT_SECRET = crypto.randomBytes(32).toString('hex');
@@ -183,6 +183,8 @@ function createApp(opts = {}) {
   const osrmTimeoutMs = Number.isFinite(opts.osrmTimeoutMs) && opts.osrmTimeoutMs > 0
     ? opts.osrmTimeoutMs
     : geo.OSRM_TIMEOUT_MS;
+  const corsOrigins = opts.corsOrigins ?? process.env.CORS_ORIGINS ?? '';
+  const rateLimiters = opts.rateLimiters || createRateLimiters(opts);
 
   const osrmCache = new Map();
   const inFlightByIncident = new Map();
@@ -195,12 +197,18 @@ function createApp(opts = {}) {
 
   const app = express();
   app.disable('x-powered-by');
-  app.use(cors());
+  app.set('trust proxy', 1);
+  app.use(applySecurityHeaders);
+  const TEAM_DIR = path.join(__dirname, '..', 'public', 'team');
+  const OWN_DIR = path.join(__dirname, '..', 'public', 'app');
+  // Public Vite module scripts/stylesheets are loaded with crossorigin; serve /assets before
+  // CORS enforcement so a proxy Host rewrite can never blank the page, while keeping API
+  // and HTML routes strictly under CORS policy.
+  app.use('/assets', express.static(path.join(TEAM_DIR, 'assets')));
+  app.use(createCorsMiddleware(corsOrigins));
   app.use(express.json({ limit: '100kb' }));
   // The frontend is served by this same service, so the page and the API share one origin.
   const router = express.Router();
-  const TEAM_DIR = path.join(__dirname, '..', 'public', 'team');
-  const OWN_DIR = path.join(__dirname, '..', 'public', 'app');
 
   function fail(res, status, code, message) { return res.status(status).json({ error: { code, message } }); }
   function audit(role, call, summary) {
@@ -479,7 +487,7 @@ function createApp(opts = {}) {
             live_etas_json = ?, live_eta_retrieved_at = ?, live_eta_reason = ?
         WHERE id = ?`)
         .run(cls.mode, key, inc.origin_lat, inc.origin_lon, JSON.stringify(cached.rows), cached.retrievedAt, reason, inc.id);
-      audit('system', 'osrm/cache', `${inc.id}: reused cached OSRM ETAs for ${key} (${cls.mode})`);
+      audit('system', 'osrm/cache', `${inc.id}: reused cached OSRM ETAs (${cls.mode})`);
       if (keyChanged && hasTriage) {
         runRouter(getIncident(inc.id), 'auto-routed', 'system');
         audit('system', 'router rerun', `${inc.id}: router re-ran after cached OSRM ETAs applied`);
@@ -528,7 +536,7 @@ function createApp(opts = {}) {
               live_etas_json = ?, live_eta_retrieved_at = ?, live_eta_reason = ?
           WHERE id = ?`)
           .run(latestCls.mode, key, latest.origin_lat, latest.origin_lon, JSON.stringify(result.rows), result.retrievedAt, reason, latest.id);
-        audit('system', 'osrm/table', `${latest.id}: ${latestCls.mode} ETAs loaded for ${key} (${Object.keys(result.rows).length}/${destinations.length} hospitals)`);
+        audit('system', 'osrm/table', `${latest.id}: ${latestCls.mode} ETAs loaded (${Object.keys(result.rows).length}/${destinations.length} hospitals)`);
         if (getTriage(latest.id)) {
           runRouter(getIncident(latest.id), 'auto-routed', 'system');
           audit('system', 'router rerun', `${latest.id}: router re-ran after ${latestCls.mode === 'osrm_live' ? 'live' : 'approximate'} OSRM ETAs arrived`);
@@ -879,21 +887,24 @@ function createApp(opts = {}) {
     + '<path d="M27 11h10v16h16v10H37v16H27V37H11V27h16z" fill="#f79009"/></svg>';
   router.get(['/favicon.ico', '/favicon.svg'], (req, res) => res.type('image/svg+xml').set('cache-control', 'public, max-age=86400').send(FAVICON_SVG));
 
-  router.post('/auth/login', (req, res) => {
+  router.post('/auth/login', rateLimiters.auth, (req, res) => {
     const { username, password } = req.body || {};
-    if (!username || !password) return fail(res, 400, 'BAD_REQUEST', 'username and password are required.');
-    const user = db.prepare('SELECT * FROM users WHERE username = ?').get(String(username));
+    if (typeof username !== 'string' || typeof password !== 'string' || !username.trim() || !password) {
+      return fail(res, 400, 'BAD_REQUEST', 'username and password are required.');
+    }
+    const cleanUser = cleanText(username, 64) || 'unknown';
+    const user = db.prepare('SELECT * FROM users WHERE username = ?').get(username);
     if (!user || !verifyPassword(password, user.password_hash)) {
-      audit('public', 'auth/login', `Failed login for ${username}`);
+      audit('public', 'auth/login', `Failed login for ${cleanUser}`);
       return fail(res, 401, 'BAD_CREDENTIALS', 'Wrong username or password.');
     }
     const token = signToken({ sub: user.id, role: user.role, hospitalId: user.hospital_id }, jwtSecret);
-    audit(user.role, 'auth/login', `Login ${username}`);
+    audit(user.role, 'auth/login', `Login ${cleanUser}`);
     res.json({ token, role: user.role, hospitalId: user.hospital_id });
   });
 
   // Mints a scoped demo JWT per role so the no-login demo works without ALLOW_DEMO_ROLE_HEADER.
-  router.post('/auth/demo', (req, res) => {
+  router.post('/auth/demo', rateLimiters.auth, (req, res) => {
     const body = req.body || {};
     const role = String(body.role || '').trim().toLowerCase();
     if (!['dispatch', 'hospital', 'admin'].includes(role)) {
@@ -937,7 +948,7 @@ function createApp(opts = {}) {
     res.json(buildSnapshot(req.auth.role, { hospitalId: req.auth.hospitalId }));
   });
 
-  router.post('/incidents', (req, res) => {
+  router.post('/incidents', rateLimiters.incident, (req, res) => {
     if (req.auth.error) return fail(res, 401, 'INVALID_TOKEN', 'Authorization token is invalid or expired.');
     const now = Date.now();
     const body = req.body || {};
@@ -1033,10 +1044,13 @@ function createApp(opts = {}) {
         originLat, originLon, originLabel, routingSet, caseRef, freshnessBasis,
         locationSource, locationAccuracyM, locationTimestamp, locationStatus, manualLandmark
       );
+    const auditLoc = (locationSource === 'gps' || locationSource === 'gps_approximate')
+      ? (manualLandmark ? `${manualLandmark} (GPS recorded)` : 'GPS coordinates recorded')
+      : location;
     audit(
       req.auth.role || 'public',
       'incidents',
-      `Incident ${id} created [${locationSource}${locationAccuracyM != null ? ` ±${Math.round(locationAccuracyM)}m` : ''}] at ${location}, sticker ${token}${routingSet ? `, routing set ${routingSet}` : ''}`
+      `Incident ${id} created [${locationSource}${locationAccuracyM != null ? ` ±${Math.round(locationAccuracyM)}m` : ''}] at ${auditLoc}, sticker ${token}${routingSet ? `, routing set ${routingSet}` : ''}`
     );
     scheduleLiveEtaForIncident(getIncident(id));
     const responseRole = (req.auth.role === 'dispatch' || req.auth.role === 'admin') ? req.auth.role : 'bystander';
@@ -1044,7 +1058,7 @@ function createApp(opts = {}) {
   });
 
   // Public (with matching QR token) or staff: update bystander GPS or manual landmark without blocking triage.
-  router.patch('/incidents/current/location', (req, res) => {
+  router.patch('/incidents/current/location', rateLimiters.incident, (req, res) => {
     if (req.auth.error) return fail(res, 401, 'INVALID_TOKEN', 'Authorization token is invalid or expired.');
     const inc = getCurrentIncident();
     if (!inc) return fail(res, 404, 'NO_INCIDENT', 'No active incident.');
@@ -1084,7 +1098,7 @@ function createApp(opts = {}) {
       audit(
         req.auth.role || 'bystander',
         'incidents/location',
-        `${inc.id}: updated [${parsedGeo.locationSource}${parsedGeo.accuracy != null ? ` ±${Math.round(parsedGeo.accuracy)}m` : ''}] ${coordText}${nextLandmark ? ` (${nextLandmark})` : ''}`
+        `${inc.id}: updated [${parsedGeo.locationSource}${parsedGeo.accuracy != null ? ` ±${Math.round(parsedGeo.accuracy)}m` : ''}]${nextLandmark ? ` (${nextLandmark})` : ' (coordinates redacted)'}`
       );
     } else if (parsedGeo.kind === 'manual') {
       const hasExistingRealGps = currentSource === 'gps' || currentSource === 'gps_approximate';

@@ -18,6 +18,7 @@ const crypto = require('node:crypto');
 const express = require('express');
 const { createApp } = require('./app');
 const { reset: resetDb } = require('./db');
+const { applySecurityHeaders, createRateLimiters } = require('./security');
 
 const COOKIE_NAME = 'ghos_sid';
 const SID_RE = /^[a-f0-9]{32}$/;
@@ -46,8 +47,12 @@ function createSessionServer(opts = {}) {
   const appOpts = opts.appOpts || {};
   const sharedJwtSecret = appOpts.jwtSecret || process.env.JWT_SECRET || EPHEMERAL_JWT_SECRET;
 
+  const sharedRateLimiters = appOpts.rateLimiters || createRateLimiters(appOpts);
+
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+  app.use(applySecurityHeaders);
 
   // Health is answered without a session: Render polls it, and a health check must not
   // create demo state (or churn a new session on every poll).
@@ -63,7 +68,12 @@ function createSessionServer(opts = {}) {
   let shared = null;
 
   function newSession() {
-    const child = createApp({ jwtSecret: sharedJwtSecret, ...appOpts, dbPath: ':memory:' });
+    const child = createApp({
+      jwtSecret: sharedJwtSecret,
+      rateLimiters: sharedRateLimiters,
+      ...appOpts,
+      dbPath: ':memory:'
+    });
     return { app: child, createdAt: Date.now(), lastSeen: Date.now() };
   }
 

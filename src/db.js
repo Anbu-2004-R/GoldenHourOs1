@@ -111,7 +111,14 @@ function openDb(dbPath) {
     'ALTER TABLE incidents ADD COLUMN location_accuracy_m REAL',
     'ALTER TABLE incidents ADD COLUMN location_timestamp INTEGER',
     'ALTER TABLE incidents ADD COLUMN location_status TEXT',
-    'ALTER TABLE incidents ADD COLUMN manual_landmark TEXT'
+    'ALTER TABLE incidents ADD COLUMN manual_landmark TEXT',
+    'ALTER TABLE incidents ADD COLUMN live_eta_status TEXT',
+    'ALTER TABLE incidents ADD COLUMN live_eta_key TEXT',
+    'ALTER TABLE incidents ADD COLUMN live_eta_lat REAL',
+    'ALTER TABLE incidents ADD COLUMN live_eta_lon REAL',
+    'ALTER TABLE incidents ADD COLUMN live_etas_json TEXT',
+    'ALTER TABLE incidents ADD COLUMN live_eta_retrieved_at TEXT',
+    'ALTER TABLE incidents ADD COLUMN live_eta_reason TEXT'
   ]) {
     try { db.exec(ddl); } catch { /* column already there */ }
   }

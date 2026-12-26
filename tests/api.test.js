@@ -32,6 +32,7 @@ async function boot(opts = {}) {
     return { status: res.status, body: json };
   }
   const close = () => new Promise((resolve) => {
+    try { app.locals.dispose?.(); } catch {}
     try { server.closeAllConnections(); } catch {}
     server.close(() => resolve());
   });
@@ -985,4 +986,284 @@ test('geolocation: invalid coordinates, accuracy, timestamp, and mismatched toke
   await env.close();
 });
 
+// ---------------------------------------------------------------------------
+// Live OSRM Table API ETAs from actual bystander GPS coordinates
+// ---------------------------------------------------------------------------
+const geo = require('../src/geo');
 
+function makeOsrmMock(durationsById, distancesById = {}) {
+  const dests = geo.getRealHospitalCoords();
+  const calls = [];
+  const fetchFn = async (url, init) => {
+    calls.push({ url, init });
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          code: 'Ok',
+          durations: [dests.map((d) => durationsById[d.id] ?? null)],
+          distances: [dests.map((d) => distancesById[d.id] ?? null)]
+        };
+      }
+    };
+  };
+  return { fetchFn, calls, dests };
+}
+
+test('live OSRM ETAs replace fixed Walajah demo ETAs for a non-Walajah origin, cache per rounded origin, and recompute on material move', async () => {
+  const mock = makeOsrmMock(
+    { city: 600, metro: 2100, district: 5400, arogya: 2400 },
+    { city: 5200, metro: 31800, district: 84200, arogya: 38400 }
+  );
+  const env = await boot({ allowDemoRoleHeader: false, osrmFetch: mock.fetchFn, osrmTimeoutMs: 1000 });
+
+  // Verify sourced coordinates come from data/corridor_facilities_real.csv (+ arogya OSM node).
+  const byCoordId = Object.fromEntries(mock.dests.map((d) => [d.id, d]));
+  assert.equal(byCoordId.city.lat, 13.0147972);
+  assert.equal(byCoordId.city.lon, 80.2156772);
+  assert.equal(byCoordId.city.coordSource, 'data/corridor_facilities_real.csv');
+  assert.equal(byCoordId.metro.lat, 12.9567121);
+  assert.equal(byCoordId.district.lat, 12.9261259);
+  assert.equal(byCoordId.arogya.lat, 12.9376308);
+
+  const created = await env.call('POST', '/incidents', {
+    body: {
+      token: 'osrm-live-01',
+      latitude: 13.05001,
+      longitude: 80.22001,
+      accuracy: 42,
+      timestamp: Date.now()
+    }
+  });
+  assert.equal(created.status, 201);
+  await env.app.locals.waitForPendingEtas();
+
+  assert.equal(mock.calls.length, 1, 'OSRM Table API called once for incident creation');
+  assert.match(mock.calls[0].url, /\/table\/v1\/driving\/80\.22001,13\.05001;/);
+  assert.match(mock.calls[0].url, /sources=0&destinations=1;2;3;4&annotations=duration,distance/);
+
+  await env.call('POST', '/incidents/current/triage', {
+    body: { token: 'osrm-live-01', eye: 3, verbal: 1, motor: 2, severeBleeding: true, guideStepsDone: 2 }
+  });
+
+  const dispAuth = await env.call('POST', '/auth/demo', { body: { role: 'dispatch' } });
+  const s1 = (await env.call('GET', '/state?role=dispatch', { token: dispAuth.body.token })).body;
+  const s2 = (await env.call('GET', '/state?role=dispatch', { token: dispAuth.body.token })).body;
+  assert.equal(mock.calls.length, 1, 'normal page refreshes must not repeatedly call OSRM');
+
+  assert.equal(s1.incident.liveEtaStatus, 'osrm_live');
+  assert.ok(s1.incident.liveEtaRetrievedAt, 'retrieval timestamp is exposed for live OSRM ETAs');
+  const byId = Object.fromEntries(s1.routing.evaluated.map((e) => [e.hospitalId, e]));
+  assert.equal(byId.city.etaMinutes, 10);
+  assert.equal(byId.city.etaKm, 5.2);
+  assert.equal(byId.city.etaSource, 'osrm_live');
+  assert.ok(byId.city.etaRetrievedAt);
+  assert.equal(byId.metro.etaMinutes, 35);
+  assert.equal(byId.metro.etaKm, 31.8);
+  assert.equal(byId.arogya.etaMinutes, 40);
+  assert.equal(byId.arogya.etaKm, 38.4);
+  assert.equal(byId.district.etaMinutes, 90);
+  assert.equal(byId.district.etaKm, 84.2);
+  assert.notEqual(byId.arogya.etaMinutes, 20.9, 'live ETA differs from fixed Walajah demo ETA');
+  assert.equal(s1.routing.destination.hospitalId, 'arogya', 'arogya still wins inside 45m ceiling');
+  assert.equal(s2.routing.evaluated[0].etaMinutes, 10);
+
+  // Bystander privacy wall must remain intact with live OSRM ETAs.
+  const byst = (await env.call('GET', '/state?role=bystander')).body;
+  const bystText = JSON.stringify(byst);
+  assert.equal(/blood/i.test(bystText), false);
+  assert.equal(bystText.includes('breakdown'), false);
+  assert.equal(bystText.includes('evaluated'), false);
+  assert.equal(byst.atmist, null);
+  assert.deepEqual(byst.apiLog, []);
+  assert.deepEqual(Object.keys(byst.routing).sort(), ['blocked', 'destination']);
+  assert.deepEqual(Object.keys(byst.routing.destination).sort(), ['etaMinutes', 'name']);
+  assert.equal(byst.routing.destination.etaMinutes, 40);
+
+  // Tiny GPS jitter (<50m) must reuse cached ETAs without calling OSRM again.
+  await env.call('PATCH', '/incidents/current/location', {
+    body: { token: 'osrm-live-01', latitude: 13.05008, longitude: 80.22005, accuracy: 35, timestamp: Date.now() }
+  });
+  await env.app.locals.waitForPendingEtas();
+  assert.equal(mock.calls.length, 1, 'minor jitter must not trigger a new OSRM call');
+
+  // Material move (>=50m, different rounded origin) triggers recomputation.
+  await env.call('PATCH', '/incidents/current/location', {
+    body: { token: 'osrm-live-01', latitude: 13.08268, longitude: 80.27072, accuracy: 30, timestamp: Date.now() }
+  });
+  await env.app.locals.waitForPendingEtas();
+  assert.equal(mock.calls.length, 2, 'material location change recomputes OSRM ETAs');
+  await env.close();
+});
+
+test('live OSRM accuracy tiers: 100-1000m is labelled approximate OSRM, and >1000m skips OSRM and uses demo fallback', async () => {
+  const mock = makeOsrmMock(
+    { city: 900, metro: 1800, district: 4800, arogya: 2400 },
+    { city: 7500, metro: 22100, district: 78000, arogya: 39000 }
+  );
+  const env = await boot({ osrmFetch: mock.fetchFn, osrmTimeoutMs: 1000 });
+
+  // >1000m must NOT call OSRM and must keep demo fallback clearly labelled.
+  const coarse = await env.call('POST', '/incidents', {
+    body: { token: 'gps-coarse-01', latitude: 13.08268, longitude: 80.27072, accuracy: 1500, timestamp: Date.now() }
+  });
+  assert.equal(coarse.status, 201);
+  await env.app.locals.waitForPendingEtas();
+  assert.equal(mock.calls.length, 0, 'accuracy >1000m must never call OSRM');
+
+  await env.call('POST', '/incidents/current/triage', {
+    body: { token: 'gps-coarse-01', eye: 3, verbal: 1, motor: 2, severeBleeding: true }
+  });
+  const coarseState = (await env.call('GET', '/state?role=dispatch', { role: 'dispatch' })).body;
+  assert.equal(coarseState.incident.liveEtaStatus, 'too_approximate');
+  assert.match(coarseState.incident.liveEtaReason, /1000 m/);
+  const coarseById = Object.fromEntries(coarseState.routing.evaluated.map((e) => [e.hospitalId, e]));
+  assert.equal(coarseById.arogya.etaMinutes, 20.9, 'falls back to seeded demo ETA');
+  assert.equal(coarseById.arogya.etaSource, 'demo_fallback');
+  assert.equal(coarseById.arogya.etaKm, null, 'demo fallback does not report fake km from GPS');
+  assert.equal(coarseById.arogya.etaRetrievedAt, null);
+
+  // 100-1000m calls OSRM and labels every ETA approximate OSRM.
+  const mid = await env.call('POST', '/incidents', {
+    body: { token: 'gps-mid-01', latitude: 12.9666, longitude: 79.9458, accuracy: 450, timestamp: Date.now() }
+  });
+  assert.equal(mid.status, 201);
+  await env.app.locals.waitForPendingEtas();
+  assert.equal(mock.calls.length, 1);
+
+  await env.call('POST', '/incidents/current/triage', {
+    body: { token: 'gps-mid-01', eye: 3, verbal: 1, motor: 2, severeBleeding: true }
+  });
+  const midState = (await env.call('GET', '/state?role=dispatch', { role: 'dispatch' })).body;
+  assert.equal(midState.incident.liveEtaStatus, 'osrm_approximate');
+  const midById = Object.fromEntries(midState.routing.evaluated.map((e) => [e.hospitalId, e]));
+  assert.equal(midById.metro.etaMinutes, 30);
+  assert.equal(midById.metro.etaKm, 22.1);
+  assert.equal(midById.metro.etaSource, 'osrm_approximate');
+  assert.ok(midById.metro.etaRetrievedAt);
+  await env.close();
+});
+
+test('OSRM timeout or failure never blocks triage, ambulance assignment, routing, or pre-alert and labels demo fallback', async () => {
+  // Slow/hanging mock that ignores AbortSignal — must still time out cleanly at osrmTimeoutMs.
+  const hangingFetch = () => new Promise(() => {});
+  const envTimeout = await boot({ osrmFetch: hangingFetch, osrmTimeoutMs: 80 });
+
+  const created = await envTimeout.call('POST', '/incidents', {
+    body: { token: 'osrm-timeout-01', latitude: 13.08268, longitude: 80.27072, accuracy: 20, timestamp: Date.now() }
+  });
+  assert.equal(created.status, 201);
+
+  // Triage succeeds immediately without waiting for OSRM timeout.
+  const tri = await envTimeout.call('POST', '/incidents/current/triage', {
+    body: { token: 'osrm-timeout-01', eye: 3, verbal: 1, motor: 2, severeBleeding: true }
+  });
+  assert.equal(tri.status, 200);
+  assert.equal(tri.body.incident.ambulanceId, 'AMB-07');
+  assert.equal(tri.body.routing.destination.name, 'CMC Vellore Ranipet Campus');
+
+  await envTimeout.app.locals.waitForPendingEtas();
+  const afterTimeout = (await envTimeout.call('GET', '/state?role=dispatch', { role: 'dispatch' })).body;
+  assert.equal(afterTimeout.incident.liveEtaStatus, 'fallback');
+  assert.match(afterTimeout.incident.liveEtaReason, /timed out/i);
+  assert.equal(afterTimeout.preAlerts.length, 1);
+  assert.equal(afterTimeout.preAlerts[0].status, 'sent');
+  assert.equal(afterTimeout.routing.evaluated.every((e) => e.etaSource === 'demo_fallback'), true);
+  assert.equal(afterTimeout.routing.evaluated.every((e) => e.etaKm === null), true);
+  await envTimeout.close();
+
+  // HTTP 500 error also falls back gracefully without blocking.
+  const errorFetch = async () => ({ ok: false, status: 503, async json() { return {}; } });
+  const envErr = await boot({ osrmFetch: errorFetch, osrmTimeoutMs: 500 });
+  await envErr.call('POST', '/incidents', {
+    body: { token: 'osrm-err-01', latitude: 13.08268, longitude: 80.27072, accuracy: 20, timestamp: Date.now() }
+  });
+  await envErr.call('POST', '/incidents/current/triage', {
+    body: { token: 'osrm-err-01', eye: 3, verbal: 1, motor: 2, severeBleeding: true }
+  });
+  await envErr.app.locals.waitForPendingEtas();
+  const afterErr = (await envErr.call('GET', '/state?role=dispatch', { role: 'dispatch' })).body;
+  assert.equal(afterErr.incident.liveEtaStatus, 'fallback');
+  assert.match(afterErr.incident.liveEtaReason, /503/);
+  assert.equal(afterErr.incident.ambulanceId, 'AMB-07');
+  assert.equal(afterErr.preAlerts.length, 1);
+  assert.equal(afterErr.routing.evaluated.every((e) => e.etaSource === 'demo_fallback'), true);
+  await envErr.close();
+});
+
+test('CRITICAL hard-gate and 45m ETA ceiling apply when live OSRM ETAs arrive after triage, cancelling previous pre-alert', async () => {
+  // Release OSRM response manually AFTER triage has already dispatched and sent a pre-alert.
+  let releaseOsrm;
+  const gatePromise = new Promise((resolve) => { releaseOsrm = resolve; });
+  const dests = geo.getRealHospitalCoords();
+  const durationsById = { city: 480, metro: 2700, district: 6720, arogya: 7680 }; // 8m, 45m, 112m, 128m
+  const distancesById = { city: 4200, metro: 36100, district: 88500, arogya: 102400 };
+  const delayedFetch = async () => {
+    await gatePromise;
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          code: 'Ok',
+          durations: [dests.map((d) => durationsById[d.id])],
+          distances: [dests.map((d) => distancesById[d.id])]
+        };
+      }
+    };
+  };
+
+  const env = await boot({ osrmFetch: delayedFetch, osrmTimeoutMs: 2000 });
+  await env.call('POST', '/incidents', {
+    body: { token: 'osrm-ceil-01', latitude: 13.08268, longitude: 80.27072, accuracy: 15, timestamp: Date.now() }
+  });
+  await env.call('POST', '/incidents/current/triage', {
+    body: { token: 'osrm-ceil-01', eye: 3, verbal: 1, motor: 2, severeBleeding: true }
+  });
+
+  // Before live ETAs arrive: AMB-07 is already dispatched and fallback pre-alert was issued.
+  const before = (await env.call('GET', '/state?role=dispatch', { role: 'dispatch' })).body;
+  assert.equal(before.incident.ambulanceId, 'AMB-07');
+  assert.equal(before.incident.liveEtaStatus, 'pending');
+  assert.equal(before.preAlerts.length, 1);
+  assert.equal(before.preAlerts[0].hospitalId, 'arogya');
+  assert.equal(before.preAlerts[0].status, 'sent');
+
+  // Now live OSRM ETAs arrive showing arogya is 128m (>45m ceiling), while closer hospitals fail the hard gate.
+  releaseOsrm();
+  await env.app.locals.waitForPendingEtas();
+
+  const after = (await env.call('GET', '/state?role=dispatch', { role: 'dispatch' })).body;
+  assert.equal(after.incident.liveEtaStatus, 'osrm_live');
+  assert.equal(after.routing.blocked, true, 'routing blocks when only gate-passing hospital exceeds 45m ceiling');
+  assert.equal(after.routing.destination, null);
+  assert.equal(after.routing.ceiling.exceeded, true);
+  assert.match(after.routing.blockedReason, /ETA ceiling/);
+  assert.equal(after.incident.destinationPending, true);
+  assert.equal(after.incident.ambulanceId, 'AMB-07', 'ambulance stays dispatched to scene');
+  assert.equal(after.preAlerts[0].status, 'cancelled', 'previous pre-alert is cancelled when live ETAs invalidate destination');
+  assert.equal(after.routing.overrideOptions.some((o) => o.hospitalId === 'city'), false, 'stale >6h hospital still excluded from override');
+
+  const byId = Object.fromEntries(after.routing.evaluated.map((e) => [e.hospitalId, e]));
+  assert.equal(byId.city.etaMinutes, 8);
+  assert.equal(byId.city.gatePass, false, 'nearest hospital fails CRITICAL hard gate + freshness');
+  assert.equal(byId.arogya.etaMinutes, 128);
+  assert.equal(byId.arogya.etaKm, 102.4);
+  assert.equal(byId.arogya.pastCeiling, true);
+  assert.ok(after.apiLog.some((l) => l.call === 'router reroute'), 'reroute is recorded in audit log');
+
+  // Manual override uses the live OSRM ETA for the chosen fresh hospital (metro: 45m, not demo 48.7m).
+  const ov = await env.call('POST', '/dispatch/override', {
+    role: 'dispatch',
+    body: { hospitalId: 'metro', reason: 'Stabilise-then-transfer: only fresh hospital inside 45m ceiling' }
+  });
+  assert.equal(ov.status, 200);
+  const afterOv = (await env.call('GET', '/state?role=dispatch', { role: 'dispatch' })).body;
+  assert.equal(afterOv.incident.destinationId, 'metro');
+  assert.equal(afterOv.routing.destination.etaMinutes, 45);
+  assert.equal(afterOv.preAlerts[1].hospitalId, 'metro');
+  assert.equal(afterOv.preAlerts[1].status, 'sent');
+  assert.equal(afterOv.preAlerts[1].atmist.etaMinutes, 45);
+  await env.close();
+});

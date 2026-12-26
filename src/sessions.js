@@ -80,6 +80,7 @@ function createSessionServer(opts = {}) {
     const s = sessions.get(sid);
     if (!s) return;
     sessions.delete(sid);
+    try { s.app.locals.dispose?.(); } catch { /* ignore */ }
     try { s.app.locals.db.close(); } catch { /* already closed */ }
   }
 
@@ -137,7 +138,11 @@ function createSessionServer(opts = {}) {
 
   function close() {
     for (const sid of [...sessions.keys()]) dropSession(sid);
-    if (shared) { try { shared.app.locals.db.close(); } catch { /* ignore */ } shared = null; }
+    if (shared) {
+      try { shared.app.locals.dispose?.(); } catch { /* ignore */ }
+      try { shared.app.locals.db.close(); } catch { /* ignore */ }
+      shared = null;
+    }
   }
 
   return {

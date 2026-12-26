@@ -19,8 +19,31 @@ const EPHEMERAL_JWT_SECRET = crypto.randomBytes(32).toString('hex');
 const DEMO_CLOCK_SCALE = Number(process.env.DEMO_CLOCK_SCALE || 30);
 const QR_TOKEN_RE = /^[a-z0-9][a-z0-9-]{3,39}$/;
 const POOR_ACCURACY_THRESHOLD_M = 100;
+const MAX_USABLE_ACCURACY_M = 1000;
+const MATERIAL_MOVE_M = 50;
+const OSRM_CACHE_MAX = 500;
 const LOCATION_SOURCES = ['gps', 'gps_approximate', 'manual', 'simulated', 'case'];
 const LOCATION_STATUSES = ['ok', 'poor_accuracy', 'permission_denied', 'unavailable', 'timeout', 'simulated_fallback', 'case_replay', 'pending'];
+
+function classifyGpsEta(accuracy) {
+  if (accuracy != null && accuracy > MAX_USABLE_ACCURACY_M) {
+    return {
+      usable: false,
+      mode: 'too_approximate',
+      reason: `GPS accuracy is ±${Math.round(accuracy)} m (>1000 m) — real ETA unavailable, showing demo fallback`
+    };
+  }
+  if (accuracy != null && accuracy <= POOR_ACCURACY_THRESHOLD_M) {
+    return { usable: true, mode: 'osrm_live', reason: null };
+  }
+  return {
+    usable: true,
+    mode: 'osrm_approximate',
+    reason: accuracy == null
+      ? 'GPS accuracy unknown — road ETA marked approximate'
+      : `GPS accuracy is ±${Math.round(accuracy)} m (100–1000 m) — road ETA marked approximate`
+  };
+}
 
 function isStrictFiniteNumber(v) {
   return typeof v === 'number' && Number.isFinite(v);
@@ -155,6 +178,17 @@ function createApp(opts = {}) {
   const allowDemoRoleHeader = opts.allowDemoRoleHeader
     ?? (String(process.env.ALLOW_DEMO_ROLE_HEADER ?? 'true').toLowerCase() !== 'false');
   const escalationDeadlineMs = opts.escalationDeadlineMs ?? Number(process.env.ESCALATION_DEADLINE_MS ?? 20000);
+  const osrmFetchFn = opts.osrmFetch ?? globalThis.fetch;
+  const osrmBaseUrl = opts.osrmBaseUrl ?? geo.OSRM_BASE_URL;
+  const osrmTimeoutMs = Number.isFinite(opts.osrmTimeoutMs) && opts.osrmTimeoutMs > 0
+    ? opts.osrmTimeoutMs
+    : geo.OSRM_TIMEOUT_MS;
+
+  const osrmCache = new Map();
+  const inFlightByIncident = new Map();
+  const pendingEtaPromises = new Set();
+  const activeAborts = new Set();
+  let disposed = false;
 
   const db = openDb(dbPath);
   ensureSeed(db);
@@ -250,6 +284,9 @@ function createApp(opts = {}) {
       isRealGps,
       isApproximate,
       isSimulatedLocation,
+      liveEtaStatus: inc.live_eta_status || null,
+      liveEtaRetrievedAt: inc.live_eta_retrieved_at || null,
+      liveEtaReason: inc.live_eta_reason || null,
       routingSet: inc.routing_set || null,
       routingProvenance: geo.provenanceForSet(inc.routing_set),
       caseRef: inc.case_ref || null,
@@ -343,7 +380,7 @@ function createApp(opts = {}) {
       if (!inc) continue;
       db.prepare("UPDATE escalations SET status = 'timed-out' WHERE incident_id = ?").run(inc.id);
       db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('supervisor_alarm', '1')").run();
-      const hospitals = hospitalsFull(now);
+      const hospitals = hospitalsForIncident(now, inc);
       const nearest = L.nearestFresh(hospitals, now);
       const tri = getTriage(inc.id);
       if (!nearest || !tri) {
@@ -362,27 +399,216 @@ function createApp(opts = {}) {
     }
   }
 
+  function cacheOsrmResult(key, result) {
+    if (osrmCache.has(key)) osrmCache.delete(key);
+    osrmCache.set(key, result);
+    if (osrmCache.size > OSRM_CACHE_MAX) {
+      const oldest = osrmCache.keys().next().value;
+      if (oldest !== undefined) osrmCache.delete(oldest);
+    }
+  }
+
+  function abortActiveEtaLookups() {
+    for (const controller of activeAborts) {
+      try { controller.abort(); } catch { /* ignore */ }
+    }
+    activeAborts.clear();
+    inFlightByIncident.clear();
+  }
+
+  function scheduleLiveEtaForIncident(inc) {
+    if (!inc || disposed) return;
+    const src = inc.location_source || (inc.case_ref ? 'case' : 'simulated');
+    // Demo and retrospective case incidents keep their static measured CSV routing sets.
+    if (src === 'simulated' || src === 'case' || inc.routing_set) return;
+
+    const hasTriage = Boolean(getTriage(inc.id));
+    if (src === 'manual' || inc.origin_lat == null || inc.origin_lon == null) {
+      const changed = inc.live_etas_json != null || inc.live_eta_status !== 'no_gps';
+      db.prepare(`UPDATE incidents
+        SET live_eta_status = 'no_gps', live_eta_key = NULL, live_eta_lat = NULL, live_eta_lon = NULL,
+            live_etas_json = NULL, live_eta_retrieved_at = NULL, live_eta_reason = ?
+        WHERE id = ?`)
+        .run('No GPS coordinates available — showing demo fallback ETAs', inc.id);
+      if (changed && hasTriage) {
+        runRouter(getIncident(inc.id), 'auto-routed', 'system');
+        audit('system', 'router rerun', `${inc.id}: router re-ran with demo fallback ETAs (no GPS)`);
+      }
+      return;
+    }
+
+    const cls = classifyGpsEta(inc.location_accuracy_m);
+    if (!cls.usable) {
+      const hadLive = inc.live_etas_json != null;
+      const statusChanged = inc.live_eta_status !== 'too_approximate';
+      db.prepare(`UPDATE incidents
+        SET live_eta_status = 'too_approximate', live_eta_key = NULL, live_eta_lat = NULL, live_eta_lon = NULL,
+            live_etas_json = NULL, live_eta_retrieved_at = NULL, live_eta_reason = ?
+        WHERE id = ?`)
+        .run(cls.reason, inc.id);
+      if (statusChanged) {
+        audit('system', 'osrm/skip', `${inc.id}: ${cls.reason}`);
+      }
+      if (hadLive && hasTriage) {
+        runRouter(getIncident(inc.id), 'auto-routed', 'system');
+        audit('system', 'router rerun', `${inc.id}: router re-ran with demo fallback ETAs (GPS accuracy >1000 m)`);
+      }
+      return;
+    }
+
+    const key = geo.roundedOriginKey(inc.origin_lat, inc.origin_lon);
+    // Reuse cached incident ETAs if the origin did not materially change (<50 m or same rounded key).
+    if (inc.live_etas_json && inc.live_eta_lat != null && inc.live_eta_lon != null) {
+      const movedM = geo.haversineMeters(inc.live_eta_lat, inc.live_eta_lon, inc.origin_lat, inc.origin_lon);
+      if (inc.live_eta_key === key || movedM < MATERIAL_MOVE_M) {
+        if (inc.live_eta_status !== cls.mode || inc.live_eta_reason !== cls.reason) {
+          db.prepare('UPDATE incidents SET live_eta_status = ?, live_eta_reason = ? WHERE id = ?')
+            .run(cls.mode, cls.reason, inc.id);
+        }
+        return;
+      }
+    }
+
+    // Reuse app-level cache keyed by rounded origin so repeated lookups never spam OSRM.
+    if (osrmCache.has(key)) {
+      const cached = osrmCache.get(key);
+      const reason = cls.reason || (cached.partial ? 'Some hospitals unroutable in OSRM; demo fallback used for missing destinations' : null);
+      const keyChanged = inc.live_eta_key !== key || !inc.live_etas_json;
+      db.prepare(`UPDATE incidents
+        SET live_eta_status = ?, live_eta_key = ?, live_eta_lat = ?, live_eta_lon = ?,
+            live_etas_json = ?, live_eta_retrieved_at = ?, live_eta_reason = ?
+        WHERE id = ?`)
+        .run(cls.mode, key, inc.origin_lat, inc.origin_lon, JSON.stringify(cached.rows), cached.retrievedAt, reason, inc.id);
+      audit('system', 'osrm/cache', `${inc.id}: reused cached OSRM ETAs for ${key} (${cls.mode})`);
+      if (keyChanged && hasTriage) {
+        runRouter(getIncident(inc.id), 'auto-routed', 'system');
+        audit('system', 'router rerun', `${inc.id}: router re-ran after cached OSRM ETAs applied`);
+      }
+      return;
+    }
+
+    if (inFlightByIncident.get(inc.id) === key) return;
+
+    const prevHadLive = Boolean(inc.live_etas_json);
+    db.prepare(`UPDATE incidents
+      SET live_eta_status = 'pending', live_eta_key = ?, live_eta_lat = ?, live_eta_lon = ?,
+          live_etas_json = NULL, live_eta_retrieved_at = NULL, live_eta_reason = ?
+      WHERE id = ?`)
+      .run(key, inc.origin_lat, inc.origin_lon, 'Fetching live OSRM road ETAs — showing demo fallback until received', inc.id);
+    if (prevHadLive && hasTriage) {
+      runRouter(getIncident(inc.id), 'auto-routed', 'system');
+    }
+
+    const incidentId = inc.id;
+    const reqLat = inc.origin_lat;
+    const reqLon = inc.origin_lon;
+    inFlightByIncident.set(incidentId, key);
+    const runAbort = new AbortController();
+    activeAborts.add(runAbort);
+
+    const task = (async () => {
+      try {
+        const destinations = geo.getRealHospitalCoords();
+        const result = await geo.fetchOsrmTable(
+          { lat: reqLat, lon: reqLon },
+          destinations,
+          { fetchFn: osrmFetchFn, baseUrl: osrmBaseUrl, timeoutMs: osrmTimeoutMs, signal: runAbort.signal }
+        );
+        if (disposed || runAbort.signal.aborted) return;
+        cacheOsrmResult(key, result);
+        const latest = getIncident(incidentId);
+        if (!latest || latest.live_eta_key !== key) return;
+        const latestSrc = latest.location_source || (latest.case_ref ? 'case' : 'simulated');
+        if (latestSrc !== 'gps' && latestSrc !== 'gps_approximate') return;
+        const latestCls = classifyGpsEta(latest.location_accuracy_m);
+        if (!latestCls.usable) return;
+        const reason = latestCls.reason || (result.partial ? 'Some hospitals unroutable in OSRM; demo fallback used for missing destinations' : null);
+        db.prepare(`UPDATE incidents
+          SET live_eta_status = ?, live_eta_key = ?, live_eta_lat = ?, live_eta_lon = ?,
+              live_etas_json = ?, live_eta_retrieved_at = ?, live_eta_reason = ?
+          WHERE id = ?`)
+          .run(latestCls.mode, key, latest.origin_lat, latest.origin_lon, JSON.stringify(result.rows), result.retrievedAt, reason, latest.id);
+        audit('system', 'osrm/table', `${latest.id}: ${latestCls.mode} ETAs loaded for ${key} (${Object.keys(result.rows).length}/${destinations.length} hospitals)`);
+        if (getTriage(latest.id)) {
+          runRouter(getIncident(latest.id), 'auto-routed', 'system');
+          audit('system', 'router rerun', `${latest.id}: router re-ran after ${latestCls.mode === 'osrm_live' ? 'live' : 'approximate'} OSRM ETAs arrived`);
+        }
+      } catch (err) {
+        if (disposed || runAbort.signal.aborted) return;
+        const latest = getIncident(incidentId);
+        if (!latest || latest.live_eta_key !== key) return;
+        const msg = err && err.name === 'AbortError'
+          ? `OSRM timed out after ${osrmTimeoutMs}ms`
+          : cleanText(String((err && err.message) || 'OSRM request failed'), 120) || 'OSRM request failed';
+        db.prepare(`UPDATE incidents
+          SET live_eta_status = 'fallback', live_etas_json = NULL, live_eta_retrieved_at = NULL, live_eta_reason = ?
+          WHERE id = ?`)
+          .run(`${msg} — showing demo fallback ETAs`, latest.id);
+        audit('system', 'osrm/fallback', `${latest.id}: ${msg}; falling back to seeded demo ETAs`);
+      } finally {
+        activeAborts.delete(runAbort);
+        if (inFlightByIncident.get(incidentId) === key) inFlightByIncident.delete(incidentId);
+        pendingEtaPromises.delete(task);
+      }
+    })();
+    pendingEtaPromises.add(task);
+  }
+
   // A case can carry a measured routing set: the drive from that crash origin to each
   // hospital, produced by a road engine and recorded with its provenance. When it does,
-  // those ETAs replace the seeded demonstration ones for this incident only. When it does
-  // not, the demo path is untouched.
+  // those ETAs replace the seeded demonstration ones for this incident only. Real GPS
+  // incidents use cached live/approximate OSRM Table API ETAs when available, and fall
+  // back explicitly to the seeded demo ETAs labelled 'demo_fallback'.
   function hospitalsForIncident(now, inc) {
     const hospitals = hospitalsFull(now);
-    if (!inc || !inc.routing_set) return hospitals;
-    const measured = geo.etasForSet(inc.routing_set);
-    if (!measured) return hospitals;
-    // A historical case cannot inherit the demo seed's invented ages: excluding a hospital
-    // for being "7.5 hours stale" when the record's real age is unknown would decide the
-    // case on an artifact. When the case carries a freshness basis, every row is treated as
-    // current as at the crash and the screen prints the assumption instead of an age.
-    const basisAt = inc.freshness_basis ? inc.detected_at : null;
-    return hospitals.map((h) => {
-      const withEta = measured[h.id]
-        ? { ...h, etaMinutes: measured[h.id].minutes, etaKm: measured[h.id].km, etaSource: 'measured', etaEngine: measured[h.id].engine, etaRetrievedAt: measured[h.id].retrievedAt || null }
-        : { ...h, etaSource: 'none' };
-      if (basisAt == null) return withEta;
-      return { ...withEta, lastConfirmedAt: basisAt, freshnessNote: inc.freshness_basis, freshnessAssumed: true };
-    });
+    if (!inc) return hospitals;
+    if (inc.routing_set) {
+      const measured = geo.etasForSet(inc.routing_set);
+      if (!measured) return hospitals;
+      // A historical case cannot inherit the demo seed's invented ages: excluding a hospital
+      // for being "7.5 hours stale" when the record's real age is unknown would decide the
+      // case on an artifact. When the case carries a freshness basis, every row is treated as
+      // current as at the crash and the screen prints the assumption instead of an age.
+      const basisAt = inc.freshness_basis ? inc.detected_at : null;
+      return hospitals.map((h) => {
+        const withEta = measured[h.id]
+          ? { ...h, etaMinutes: measured[h.id].minutes, etaKm: measured[h.id].km, etaSource: 'measured', etaEngine: measured[h.id].engine, etaRetrievedAt: measured[h.id].retrievedAt || null }
+          : { ...h, etaSource: 'none' };
+        if (basisAt == null) return withEta;
+        return { ...withEta, lastConfirmedAt: basisAt, freshnessNote: inc.freshness_basis, freshnessAssumed: true };
+      });
+    }
+    const src = inc.location_source || (inc.case_ref ? 'case' : 'simulated');
+    if (src === 'gps' || src === 'gps_approximate' || src === 'manual') {
+      let liveRows = null;
+      if (inc.live_etas_json) {
+        try { liveRows = JSON.parse(inc.live_etas_json); } catch { liveRows = null; }
+      }
+      const mode = inc.live_eta_status === 'osrm_live' ? 'osrm_live' : 'osrm_approximate';
+      const mapped = hospitals.map((h) => {
+        const row = liveRows && liveRows[h.id];
+        if (row && typeof row.minutes === 'number' && Number.isFinite(row.minutes)) {
+          return {
+            ...h,
+            etaMinutes: row.minutes,
+            etaKm: typeof row.km === 'number' && Number.isFinite(row.km) ? row.km : null,
+            etaSource: mode,
+            etaEngine: row.engine || geo.OSRM_ENGINE,
+            etaRetrievedAt: inc.live_eta_retrieved_at || null
+          };
+        }
+        return {
+          ...h,
+          etaKm: null,
+          etaSource: 'demo_fallback',
+          etaEngine: null,
+          etaRetrievedAt: null
+        };
+      });
+      if (liveRows) mapped.sort((a, b) => a.etaMinutes - b.etaMinutes);
+      return mapped;
+    }
+    return hospitals;
   }
 
   function buildSnapshot(role, ctx = {}) {
@@ -705,6 +931,7 @@ function createApp(opts = {}) {
   });
 
   router.post('/reset', requireRole(['dispatch', 'admin']), (req, res) => {
+    abortActiveEtaLookups();
     resetDb(db);
     audit(req.auth.role, 'reset', 'Fresh demo seed state');
     res.json(buildSnapshot(req.auth.role, { hospitalId: req.auth.hospitalId }));
@@ -811,6 +1038,7 @@ function createApp(opts = {}) {
       'incidents',
       `Incident ${id} created [${locationSource}${locationAccuracyM != null ? ` ±${Math.round(locationAccuracyM)}m` : ''}] at ${location}, sticker ${token}${routingSet ? `, routing set ${routingSet}` : ''}`
     );
+    scheduleLiveEtaForIncident(getIncident(id));
     const responseRole = (req.auth.role === 'dispatch' || req.auth.role === 'admin') ? req.auth.role : 'bystander';
     res.status(201).json(buildSnapshot(responseRole, { hospitalId: req.auth.hospitalId }));
   });
@@ -879,6 +1107,12 @@ function createApp(opts = {}) {
           .run(nextLocation, nextStatus, nextLandmark, inc.id);
         audit(req.auth.role || 'bystander', 'incidents/location', `${inc.id}: manual/approximate location [${nextStatus}] ${nextLocation}`);
       }
+    }
+
+    if (parsedGeo.kind === 'gps') {
+      scheduleLiveEtaForIncident(getIncident(inc.id));
+    } else if (parsedGeo.kind === 'manual' && currentSource !== 'gps' && currentSource !== 'gps_approximate') {
+      scheduleLiveEtaForIncident(getIncident(inc.id));
     }
 
     const responseRole = isStaff ? req.auth.role : 'bystander';
@@ -993,7 +1227,7 @@ function createApp(opts = {}) {
     if (!inc) return fail(res, 404, 'NO_INCIDENT', 'No active incident.');
     const { hospitalId, reason } = req.body || {};
     if (!reason || !String(reason).trim()) return fail(res, 400, 'REASON_REQUIRED', 'A reason is required for a manual override.');
-    const hospitals = hospitalsFull(Date.now());
+    const hospitals = hospitalsForIncident(Date.now(), inc);
     const hospital = hospitals.find((h) => h.id === hospitalId);
     if (!hospital) return fail(res, 404, 'NO_HOSPITAL', `No hospital ${hospitalId}.`);
     // Rule 5/6: >6h stale is excluded from routing AND the override list.
@@ -1164,7 +1398,12 @@ function createApp(opts = {}) {
   app.locals.db = db;
   app.locals.buildSnapshot = buildSnapshot;
   app.locals.tickEscalation = tickEscalation;
-  app.locals.config = { dbPath, allowDemoRoleHeader, escalationDeadlineMs };
+  app.locals.waitForPendingEtas = () => Promise.allSettled([...pendingEtaPromises]);
+  app.locals.dispose = () => {
+    disposed = true;
+    abortActiveEtaLookups();
+  };
+  app.locals.config = { dbPath, allowDemoRoleHeader, escalationDeadlineMs, osrmTimeoutMs };
   return app;
 }
 

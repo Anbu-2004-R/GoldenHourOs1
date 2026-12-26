@@ -30,6 +30,10 @@ test('the team bundle is served from the app root with its assets', () => {
   assert.ok(bundleJs.includes('SIMULATED DEMO FALLBACK'), 'simulated demo fallback clearly labelled');
   assert.ok(bundleJs.includes('MANUAL / APPROXIMATE'), 'manual/approximate location clearly labelled');
   assert.ok(bundleJs.includes('Open map for '), 'dispatch ambulance map link present');
+  assert.ok(bundleJs.includes('live OSRM'), 'live OSRM ETA source label present');
+  assert.ok(bundleJs.includes('approximate OSRM'), 'approximate OSRM ETA source label present');
+  assert.ok(bundleJs.includes('demo fallback'), 'demo fallback ETA source label present');
+  assert.ok(bundleJs.includes('GPS accuracy is too approximate (>1000 m)'), 'too-approximate GPS ETA notice present');
 });
 
 test('our own page still speaks the Section 11 contract', () => {

@@ -78,7 +78,15 @@ CREATE TABLE IF NOT EXISTS incidents (
   location_accuracy_m REAL,
   location_timestamp  INTEGER,
   location_status     TEXT,
-  manual_landmark     TEXT
+  manual_landmark     TEXT,
+  -- Cached live/approximate OSRM road ETAs for real GPS incidents. Null on demo/case incidents.
+  live_eta_status     TEXT,
+  live_eta_key        TEXT,
+  live_eta_lat        REAL,
+  live_eta_lon        REAL,
+  live_etas_json      TEXT,
+  live_eta_retrieved_at TEXT,
+  live_eta_reason     TEXT
 );
 
 CREATE TABLE IF NOT EXISTS triage (

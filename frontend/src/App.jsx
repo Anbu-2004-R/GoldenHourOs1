@@ -518,7 +518,18 @@ function refreshState(e, t = Date.now()) {
       ambulanceDispatchedAt: l.incident.ambulanceDispatchedAt,
       destinationId: l.incident.destinationId,
       destinationPending: l.incident.destinationPending,
-      guideStepsDone: l.incident.guideStepsDone
+      guideStepsDone: l.incident.guideStepsDone,
+      qrToken: l.incident.qrToken,
+      origin: l.incident.origin ?? null,
+      locationSource: l.incident.locationSource ?? `simulated`,
+      locationAccuracyM: l.incident.locationAccuracyM ?? null,
+      locationTimestamp: l.incident.locationTimestamp ?? null,
+      locationStatus: l.incident.locationStatus ?? null,
+      manualLandmark: l.incident.manualLandmark ?? null,
+      mapUrl: l.incident.mapUrl ?? null,
+      isRealGps: Boolean(l.incident.isRealGps),
+      isApproximate: Boolean(l.incident.isApproximate),
+      isSimulatedLocation: Boolean(l.incident.isSimulatedLocation)
     } : null,
     triage: l.triage,
     routing: l.routing ? {
@@ -551,8 +562,21 @@ var mockAdapter = {
       let t = Date.now();
       return store = initialState(t), logApiCall(e, `POST /reset`, `Mock state reset to Section 13 demo seed data.`, t), refreshState(e, t);
     },
-    async createIncident(e, t) {
-      let n = Date.now();
+    async createIncident(e, t, loc = null) {
+      let n = Date.now(),
+        hasCoords = loc && typeof loc.latitude == `number` && Number.isFinite(loc.latitude) && typeof loc.longitude == `number` && Number.isFinite(loc.longitude),
+        isManual = !hasCoords && (loc?.locationSource === `manual` || Boolean(loc?.manualLandmark)),
+        acc = hasCoords && typeof loc.accuracy == `number` && Number.isFinite(loc.accuracy) ? loc.accuracy : null,
+        isGood = hasCoords && acc !== null && acc <= 100,
+        src = hasCoords ? (isGood ? `gps` : `gps_approximate`) : isManual ? `manual` : `simulated`,
+        lm = typeof loc?.manualLandmark == `string` ? loc.manualLandmark.trim() || null : null,
+        origin = hasCoords ? {
+          lat: loc.latitude,
+          lon: loc.longitude,
+          label: lm ? `${lm} (GPS ${loc.latitude.toFixed(5)}, ${loc.longitude.toFixed(5)})` : `GPS ${loc.latitude.toFixed(5)}, ${loc.longitude.toFixed(5)}`
+        } : null,
+        mapUrl = hasCoords ? `https://www.google.com/maps?q=${encodeURIComponent(`${loc.latitude},${loc.longitude}`)}` : lm ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(lm)}` : null,
+        locText = hasCoords ? origin.label : isManual ? (lm || `Manual landmark pending (${loc?.locationStatus || `gps unavailable`})`) : `Mock corridor (simulated fallback — not real GPS)`;
       return store.ambulances = store.ambulances.map(e => ({
         ...e,
         status: `available`
@@ -560,7 +584,18 @@ var mockAdapter = {
         id: `INC-${String(Math.floor(1e3 + n % 9e3))}`,
         detectedAt: n,
         qrOpenedAt: n,
-        location: `Mock corridor (fictional, no real road)`,
+        qrToken: e || `demo-tn-048`,
+        location: locText,
+        origin,
+        locationSource: src,
+        locationAccuracyM: acc,
+        locationTimestamp: hasCoords ? (loc.timestamp || n) : null,
+        locationStatus: hasCoords ? (isGood ? `ok` : `poor_accuracy`) : isManual ? (loc?.locationStatus || `unavailable`) : `simulated_fallback`,
+        manualLandmark: lm,
+        mapUrl,
+        isRealGps: hasCoords,
+        isApproximate: src === `gps_approximate` || src === `manual`,
+        isSimulatedLocation: src === `simulated`,
         mechanism: `Two-wheeler crash (simulated)`,
         patientAge: `Approx. 30s`,
         bloodGroup: `O+`,
@@ -572,7 +607,66 @@ var mockAdapter = {
         destinationPending: !1,
         guideStepsDone: 0,
         overrideReason: null
-      }, logApiCall(t, `POST /incidents`, `Created ${store.incident.id} via QR (${e || `demo-tn-048`}).`, n), refreshState(t, n);
+      }, logApiCall(t, `POST /incidents`, `Created ${store.incident.id} via QR (${e || `demo-tn-048`}) [${src}].`, n), refreshState(t, n);
+    },
+    async updateLocation(loc, t) {
+      if (!store.incident) throw Error(`No active incident.`);
+      let n = Date.now(),
+        hasCoords = loc && typeof loc.latitude == `number` && Number.isFinite(loc.latitude) && typeof loc.longitude == `number` && Number.isFinite(loc.longitude),
+        lm = typeof loc?.manualLandmark == `string` ? loc.manualLandmark.trim() || null : store.incident.manualLandmark || null;
+      if (hasCoords) {
+        let acc = typeof loc.accuracy == `number` && Number.isFinite(loc.accuracy) ? loc.accuracy : null,
+          isGood = acc !== null && acc <= 100,
+          src = isGood ? `gps` : `gps_approximate`,
+          label = lm ? `${lm} (GPS ${loc.latitude.toFixed(5)}, ${loc.longitude.toFixed(5)})` : `GPS ${loc.latitude.toFixed(5)}, ${loc.longitude.toFixed(5)}`;
+        store.incident = {
+          ...store.incident,
+          location: label,
+          origin: {
+            lat: loc.latitude,
+            lon: loc.longitude,
+            label
+          },
+          locationSource: src,
+          locationAccuracyM: acc,
+          locationTimestamp: loc.timestamp || n,
+          locationStatus: isGood ? `ok` : `poor_accuracy`,
+          manualLandmark: lm,
+          mapUrl: `https://www.google.com/maps?q=${encodeURIComponent(`${loc.latitude},${loc.longitude}`)}`,
+          isRealGps: !0,
+          isApproximate: !isGood,
+          isSimulatedLocation: !1
+        };
+      } else if (!store.incident.isRealGps) {
+        let st = loc?.locationStatus || (lm ? `unavailable` : `pending`),
+          text = lm || `Manual landmark pending (${st})`;
+        store.incident = {
+          ...store.incident,
+          location: text,
+          origin: null,
+          locationSource: `manual`,
+          locationAccuracyM: null,
+          locationTimestamp: null,
+          locationStatus: st,
+          manualLandmark: lm,
+          mapUrl: lm ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(lm)}` : null,
+          isRealGps: !1,
+          isApproximate: !0,
+          isSimulatedLocation: !1
+        };
+      } else if (lm) {
+        let coordText = `GPS ${store.incident.origin.lat.toFixed(5)}, ${store.incident.origin.lon.toFixed(5)}`;
+        store.incident = {
+          ...store.incident,
+          manualLandmark: lm,
+          location: `${lm} (${coordText})`,
+          origin: {
+            ...store.incident.origin,
+            label: `${lm} (${coordText})`
+          }
+        };
+      }
+      return logApiCall(t, `PATCH /incidents/current/location`, `Updated location [${store.incident.locationSource}].`, n), refreshState(t, n);
     },
     async submitTriage(e, t) {
       let n = Date.now();
@@ -774,13 +868,21 @@ var api = {
         role: e
       });
     },
-    async createIncident(e, t = `bystander`) {
-      return adapterMode === `mock` ? mockAdapter.createIncident(e, t) : apiFetch(`/api/incidents`, {
+    async createIncident(e, t = `bystander`, loc = null) {
+      return adapterMode === `mock` ? mockAdapter.createIncident(e, t, loc) : apiFetch(`/api/incidents`, {
         method: `POST`,
         role: t,
         body: {
-          token: e
+          token: e,
+          ...(loc && typeof loc == `object` ? loc : {})
         }
+      });
+    },
+    async updateLocation(loc, t = `bystander`) {
+      return adapterMode === `mock` ? mockAdapter.updateLocation(loc, t) : apiFetch(`/api/incidents/current/location`, {
+        method: `PATCH`,
+        role: t,
+        body: loc
       });
     },
     async submitTriage(e, t = `bystander`) {
@@ -1166,7 +1268,7 @@ function HomeScreen({
   return <div className="max-w-[1100px] mx-auto px-4 sm:px-6 py-8 space-y-8">{<section className="bg-white border border-[#e4e7ec] rounded-[14px] p-6 sm:p-8 shadow-sm">{<div className="max-w-3xl space-y-3">{<p className="text-xs font-medium text-[#175cd3]">NH-48 Corridor Prototype · Emergency Trauma Routing</p>}{<h1 className="text-3xl sm:text-4xl font-bold tracking-tight text-[#101828] [text-wrap:balance]">Golden Hour OS</h1>}{<p className="text-lg font-medium text-[#344054]">Scan. Guide. Route. Save.</p>}{<p className="text-sm sm:text-base text-[#475467] leading-relaxed">One connected emergency chain from vehicle QR scan to Tamil/English bystander guidance, GCS-style triage screen, CRITICAL hard-gate hospital routing, ambulance dispatch to scene, and ATMIST trauma-team pre-alert. Not the nearest hospital — the right hospital.</p>}</div>}{<div className="mt-6 flex flex-wrap items-center gap-3">{<button type="button" disabled={t} onClick={n} className="inline-flex items-center gap-2 px-5 py-3 rounded-lg bg-[#175cd3] text-white text-sm font-semibold hover:bg-[#154eb3] disabled:opacity-50 whitespace-nowrap shrink-0">Simulate QR{<J className="w-4 h-4" />}</button>}{<button type="button" disabled={t} onClick={r} className="inline-flex items-center gap-2 px-5 py-3 rounded-lg bg-[#12805c] text-white text-sm font-semibold hover:bg-[#0e684b] disabled:opacity-50 whitespace-nowrap shrink-0">Replay demo</button>}{<button type="button" disabled={t} onClick={i} className="inline-flex items-center gap-2 px-5 py-3 rounded-lg bg-[#d92d20] text-white text-sm font-semibold hover:bg-[#b42318] disabled:opacity-50 whitespace-nowrap shrink-0">Replay blocked case</button>}{<button type="button" disabled={t} onClick={a} className="inline-flex items-center gap-2 px-5 py-3 rounded-lg bg-white border border-[#d0d5dd] text-[#344054] text-sm font-semibold hover:bg-[#f9fafb] disabled:opacity-50 whitespace-nowrap shrink-0">Reset</button>}</div>}{e?.incident && <div className="mt-6 pt-5 border-t border-[#e4e7ec] flex flex-wrap items-center gap-3 text-sm text-[#475467]">{<span className="font-mono font-semibold text-[#101828]">{e.incident.id}</span>}{<span aria-hidden="true">·</span>}{<span>{e.incident.location}</span>}{e.triage && <Fragment>{<span aria-hidden="true">·</span>}{<SeverityPill severity={e.triage.severity} compact={!0} />}{<span className="font-mono tabular-nums">{e.triage.score}/15 (E{e.triage.eye} V{e.triage.verbal} M{e.triage.motor})</span>}</Fragment>}{<span aria-hidden="true">·</span>}{<span className="font-medium text-[#101828]">{e.routing?.blocked ? `BLOCKED — Destination PENDING` : e.routing?.destination ? `Destination: ${e.routing.destination.name}` : `Awaiting triage`}</span>}</div>}</section>}{<section className="grid grid-cols-1 sm:grid-cols-2 gap-5">{s.map(e => {
         let TX = e.icon;
         return <button type="button" onClick={() => o(e.href)} className="group text-left bg-white border border-[#e4e7ec] rounded-[14px] p-6 shadow-sm hover:border-[#175cd3] transition-colors flex flex-col justify-between gap-4">{<div className="space-y-2.5">{<div className="flex items-center justify-between gap-2">{<div className="flex items-center gap-2.5">{<span className="w-9 h-9 rounded-lg bg-[#f2f4f7] text-[#0b2a4a] flex items-center justify-center shrink-0">{<TX className="w-5 h-5" />}</span>}{<h2 className="text-base font-semibold text-[#101828]">{e.title}</h2>}</div>}{<span className="text-xs text-[#667085]">Role: {e.role}</span>}</div>}{<p className="text-sm text-[#475467] leading-relaxed">{e.description}</p>}</div>}{<div className="flex items-center gap-1.5 text-sm font-medium text-[#175cd3] group-hover:translate-x-0.5 transition-transform">{<span>Open screen</span>}{<J className="w-4 h-4" />}</div>}</button>;
-      })}</section>}{<section className="bg-white border border-[#e4e7ec] rounded-[14px] p-5 text-sm text-[#475467] space-y-2">{<div className="font-semibold text-[#101828]">Production QR route & scope note</div>}{<p>In production, each vehicle carries a printed weatherproof QR sticker resolving to {<span className="font-mono text-[#101828]">/qr/:token</span>} (hash route {<span className="font-mono text-[#101828]">#/qr/:token</span>} in this prototype). Golden Hour OS strengthens emergency call 112 — it never replaces 112/108.</p>}{<p className="text-xs text-[#667085]">Simulated in prototype: crash detection (foreground only), GPS coordinates, hospital & ambulance seed data, family SMS, volunteer alerts, district reply, schematic SVG map, and Medical ID contents. All simulated items are explicitly labelled.</p>}</section>}</div>;
+      })}</section>}{<section className="bg-white border border-[#e4e7ec] rounded-[14px] p-5 text-sm text-[#475467] space-y-2">{<div className="font-semibold text-[#101828]">Production QR route & scope note</div>}{<p>In production, each vehicle carries a printed weatherproof QR sticker resolving to {<span className="font-mono text-[#101828]">/qr/:token</span>} (hash route {<span className="font-mono text-[#101828]">#/qr/:token</span>} in this prototype). Golden Hour OS strengthens emergency call 112 — it never replaces 112/108.</p>}{<p className="text-xs text-[#667085]">The QR page requests real browser GPS (with a manual landmark fallback if denied or approximate). Simulated in demo/replay mode: crash detection (foreground only), Walajah fallback origin, hospital &amp; ambulance seed data, family SMS, volunteer alerts, district reply, schematic SVG map, and Medical ID contents. All simulated items are explicitly labelled.</p>}</section>}</div>;
 }
 var guideSteps = [{
     en: `Stay calm. Do not remove the helmet.`,
@@ -1261,12 +1363,36 @@ var guideSteps = [{
     en: `No helmet / seatbelt`,
     ta: `ஹெல்மெட் / சீட்பெல்ட் இல்லை`
   }];
+var POOR_ACCURACY_THRESHOLD_M = 100;
+function safeHttpsUrl(url) {
+  if (typeof url !== `string` || !url) return null;
+  try {
+    let parsed = new URL(url);
+    return parsed.protocol === `https:` ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+function formatShortTime(ts) {
+  if (!ts) return ``;
+  try {
+    return new Date(ts).toLocaleTimeString(`en-IN`, {
+      hour: `2-digit`,
+      minute: `2-digit`,
+      second: `2-digit`,
+      hour12: !1
+    });
+  } catch {
+    return ``;
+  }
+}
 function BystanderScreen({
   token: e,
   state: t,
   busy: n,
   onStartIncident: r,
-  onSubmitTriage: i
+  onSubmitTriage: i,
+  onUpdateLocation: onUpdateLocation
 }) {
   let [a, o] = React.useState(`ta`),
     [s, c] = React.useState(0),
@@ -1280,7 +1406,16 @@ function BystanderScreen({
       breathingDifficulty: !1,
       multiplePatients: !1,
       noHelmetOrSeatbelt: !1
-    });
+    }),
+    [geoStatus, setGeoStatus] = React.useState(`requesting`),
+    [geoFix, setGeoFix] = React.useState(null),
+    [landmarkInput, setLandmarkInput] = React.useState(``),
+    [landmarkSaved, setLandmarkSaved] = React.useState(!1),
+    [landmarkSaving, setLandmarkSaving] = React.useState(!1),
+    geoSentForRef = React.useRef(null),
+    geoRequestedRef = React.useRef(!1),
+    incidentRef = React.useRef(null);
+  incidentRef.current = t?.incident ?? null;
   // The ATMIST card reports the guide steps the incident carries. Tick the same boxes on
   // screen, once per incident, so the card and the checkboxes never disagree.
   let tickedFor = React.useRef(null);
@@ -1289,9 +1424,194 @@ function BystanderScreen({
       n = t?.incident?.guideStepsDone ?? 0;
     e && n > 0 && tickedFor.current !== e && (tickedFor.current = e, d([0, 1, 2, 3].map(t => t < n)));
   }, [t?.incident?.id, t?.incident?.guideStepsDone]);
+  React.useEffect(() => {
+    let lm = t?.incident?.manualLandmark;
+    lm && !landmarkInput && setLandmarkInput(lm);
+  }, [t?.incident?.manualLandmark]);
+  let pushLocationToServer = React.useCallback(async (payload, incObj) => {
+    if (!onUpdateLocation || !incObj || !incObj.qrToken || incObj.qrToken !== e) return;
+    try {
+      await onUpdateLocation({
+        token: incObj.qrToken,
+        ...payload
+      });
+    } catch {
+      // Non-blocking: never stop triage if background location sync fails.
+    }
+  }, [onUpdateLocation, e]);
+  let requestBrowserLocation = React.useCallback(() => {
+    if (typeof window > `u` || !navigator?.geolocation) {
+      setGeoStatus(`unavailable`);
+      setGeoFix(null);
+      return;
+    }
+    setGeoStatus(`requesting`);
+    navigator.geolocation.getCurrentPosition(
+      pos => {
+        let lat = pos?.coords?.latitude,
+          lon = pos?.coords?.longitude,
+          acc = typeof pos?.coords?.accuracy == `number` && Number.isFinite(pos.coords.accuracy) ? Math.round(pos.coords.accuracy * 10) / 10 : null,
+          ts = typeof pos?.timestamp == `number` && Number.isFinite(pos.timestamp) ? Math.round(pos.timestamp) : Date.now();
+        if (typeof lat != `number` || !Number.isFinite(lat) || typeof lon != `number` || !Number.isFinite(lon)) {
+          setGeoStatus(`unavailable`);
+          setGeoFix(null);
+          return;
+        }
+        let isGood = acc !== null && acc <= POOR_ACCURACY_THRESHOLD_M,
+          fix = {
+            latitude: lat,
+            longitude: lon,
+            accuracy: acc,
+            timestamp: ts
+          };
+        setGeoFix(fix);
+        setGeoStatus(isGood ? `ok` : `poor_accuracy`);
+        let incObj = incidentRef.current;
+        if (incObj && incObj.qrToken === e) {
+          let key = `${incObj.id}:${lat.toFixed(5)}:${lon.toFixed(5)}:${acc ?? `na`}`;
+          geoSentForRef.current !== key && (geoSentForRef.current = key, pushLocationToServer({
+            ...fix,
+            ...(landmarkInput.trim() ? {
+              manualLandmark: landmarkInput.trim()
+            } : {})
+          }, incObj));
+        }
+      },
+      err => {
+        let nextStatus = err?.code === 1 ? `permission_denied` : err?.code === 3 ? `timeout` : `unavailable`;
+        setGeoFix(null);
+        setGeoStatus(nextStatus);
+        let incObj = incidentRef.current;
+        if (incObj && incObj.qrToken === e && !incObj.isRealGps && !incObj.isSimulatedLocation) {
+          pushLocationToServer({
+            locationSource: `manual`,
+            locationStatus: nextStatus,
+            ...(landmarkInput.trim() ? {
+              manualLandmark: landmarkInput.trim()
+            } : {})
+          }, incObj);
+        }
+      },
+      {
+        enableHighAccuracy: !0,
+        timeout: 8000,
+        maximumAge: 10000
+      }
+    );
+  }, [e, landmarkInput, pushLocationToServer]);
+  React.useEffect(() => {
+    geoRequestedRef.current || (geoRequestedRef.current = !0, requestBrowserLocation());
+  }, [requestBrowserLocation]);
+  React.useEffect(() => {
+    let incObj = t?.incident;
+    if (!incObj || !incObj.qrToken || incObj.qrToken !== e || !geoFix) return;
+    if (incObj.isRealGps && incObj.origin && Math.abs(incObj.origin.lat - geoFix.latitude) < 1e-5 && Math.abs(incObj.origin.lon - geoFix.longitude) < 1e-5) return;
+    let key = `${incObj.id}:${geoFix.latitude.toFixed(5)}:${geoFix.longitude.toFixed(5)}:${geoFix.accuracy ?? `na`}`;
+    geoSentForRef.current !== key && (geoSentForRef.current = key, pushLocationToServer({
+      ...geoFix,
+      ...(landmarkInput.trim() ? {
+        manualLandmark: landmarkInput.trim()
+      } : {})
+    }, incObj));
+  }, [t?.incident?.id, t?.incident?.qrToken, e, geoFix, landmarkInput, pushLocationToServer]);
+  let buildStartLocationPayload = () => {
+    let lm = landmarkInput.trim();
+    if (geoFix) return {
+      ...geoFix,
+      ...(lm ? {
+        manualLandmark: lm
+      } : {})
+    };
+    return {
+      locationSource: `manual`,
+      locationStatus: geoStatus === `requesting` ? `pending` : geoStatus,
+      ...(lm ? {
+        manualLandmark: lm
+      } : {})
+    };
+  };
+  let handleSaveLandmark = async () => {
+    let lm = landmarkInput.trim();
+    if (!lm) return;
+    setLandmarkSaving(!0);
+    setLandmarkSaved(!1);
+    try {
+      let incObj = incidentRef.current;
+      if (incObj && incObj.qrToken === e && onUpdateLocation) {
+        await onUpdateLocation({
+          token: incObj.qrToken,
+          ...(geoFix ? {
+            ...geoFix,
+            manualLandmark: lm
+          } : {
+            locationSource: `manual`,
+            locationStatus: geoStatus === `requesting` ? `unavailable` : geoStatus,
+            manualLandmark: lm
+          })
+        });
+      }
+      setLandmarkSaved(!0);
+    } catch {
+      // Do not block triage if landmark save fails.
+    } finally {
+      setLandmarkSaving(!1);
+    }
+  };
   let S = t?.incident ?? null,
-    C = t?.routing ?? null;
-  return <div className="min-h-screen bg-[#f6f7f9] text-[#101828] pb-24">{<main className="max-w-[560px] mx-auto px-4 pt-5 space-y-4">{<div className="bg-white border border-[#e4e7ec] rounded-[14px] p-4 shadow-sm space-y-3">{<div className="flex items-start justify-between gap-3">{<div>{<h1 className="text-xl font-bold text-[#101828] leading-tight">{a === `ta` ? `உதவி வருகிறது` : `Help is coming`}</h1>}{<p className="text-xs text-[#667085] mt-1 font-mono">QR · {e}</p>}</div>}{<button type="button" onClick={() => o(e => e === `ta` ? `en` : `ta`)} className="px-3 py-2 min-h-[40px] rounded-lg border border-[#d0d5dd] bg-[#f9fafb] text-xs font-semibold text-[#101828] hover:bg-[#f2f4f7] whitespace-nowrap shrink-0">{a === `ta` ? `English` : `தமிழ்`}</button>}</div>}{<Countdown detectedAt={S?.detectedAt} demoScale={t?.demoScale ?? 30} variant="light" />}{S && S.qrToken && S.qrToken !== e && <div role="alert" className="p-3 rounded-lg bg-[#fef3f2] border border-[#fecdca] text-xs text-[#b42318]"><span className="font-semibold">This sticker is not the active incident. </span>Scanned <span className="font-mono">{e}</span>, active <span className="font-mono">{S.qrToken}</span>. Triage will be refused until you scan the sticker on this vehicle.</div>}{<p className="text-xs text-[#475467] leading-relaxed">Location shared with dispatch (simulated GPS). Your phone location is not captured in this prototype. Medical details stay private: this screen shows no condition, no drug and no blood type.</p>}{S?.allergyWarning && <div className="flex items-start gap-2.5 p-3 rounded-lg bg-[#fef3c7] border border-[#f59e0b]/40 text-xs text-[#92400e]">{<Rt className="w-4 h-4 shrink-0 mt-0.5" />}{<div>{<span className="font-semibold">Medical details: </span>}{<span>{S.allergyWarning}</span>}</div>}</div>}{t?.simulated && <div className="p-2.5 rounded-lg bg-[#fef3c7] border border-[#f59e0b]/40 text-xs font-medium text-[#92400e]">SIMULATED — synthetic demo incident. No real crash, no real patient.</div>}</div>}{S ? s === 0 ? <section className="bg-white border border-[#e4e7ec] rounded-[14px] p-5 shadow-sm space-y-4">{<div className="flex items-center justify-between gap-2">{<div>{<h2 className="text-base font-bold text-[#101828]">{a === `ta` ? `முதலுதவி வழிகாட்டி (4 படிகள்)` : `First-aid guide (4 steps)`}</h2>}{<p className="text-xs text-[#667085] mt-0.5">{a === `ta` ? `செய்த படிகளைத் தொடவும்` : `Tap each step as you do it`}</p>}</div>}{<button type="button" onClick={function () {
+    C = t?.routing ?? null,
+    needsLandmark = geoStatus === `permission_denied` || geoStatus === `unavailable` || geoStatus === `timeout` || geoStatus === `poor_accuracy`,
+    activeIsSimulated = Boolean(S?.isSimulatedLocation && !geoFix);
+  return <div className="min-h-screen bg-[#f6f7f9] text-[#101828] pb-24">{<main className="max-w-[560px] mx-auto px-4 pt-5 space-y-4">{<div className="bg-white border border-[#e4e7ec] rounded-[14px] p-4 shadow-sm space-y-3">{<div className="flex items-start justify-between gap-3">{<div>{<h1 className="text-xl font-bold text-[#101828] leading-tight">{a === `ta` ? `உதவி வருகிறது` : `Help is coming`}</h1>}{<p className="text-xs text-[#667085] mt-1 font-mono">QR · {e}</p>}</div>}{<button type="button" onClick={() => o(e => e === `ta` ? `en` : `ta`)} className="px-3 py-2 min-h-[40px] rounded-lg border border-[#d0d5dd] bg-[#f9fafb] text-xs font-semibold text-[#101828] hover:bg-[#f2f4f7] whitespace-nowrap shrink-0">{a === `ta` ? `English` : `தமிழ்`}</button>}</div>}{<Countdown detectedAt={S?.detectedAt} demoScale={t?.demoScale ?? 30} variant="light" />}{S && S.qrToken && S.qrToken !== e && <div role="alert" className="p-3 rounded-lg bg-[#fef3f2] border border-[#fecdca] text-xs text-[#b42318]"><span className="font-semibold">This sticker is not the active incident. </span>Scanned <span className="font-mono">{e}</span>, active <span className="font-mono">{S.qrToken}</span>. Triage will be refused until you scan the sticker on this vehicle.</div>}{<div className={`p-3 rounded-lg border space-y-2 text-xs ${geoStatus === `ok` ? `bg-[#ecfdf3] border-[#12805c]/40 text-[#0b5d42]` : geoStatus === `requesting` ? `bg-[#eff4ff] border-[#175cd3]/30 text-[#175cd3]` : `bg-[#fef3c7] border-[#f59e0b]/40 text-[#92400e]`}`}>
+      <div className="flex items-start justify-between gap-2">
+        <div className="space-y-0.5">
+          <div className="font-semibold">
+            {geoStatus === `ok`
+              ? (a === `ta` ? `இடம் பகிரப்பட்டது (GPS)` : `Location shared (GPS)`)
+              : geoStatus === `poor_accuracy`
+                ? (a === `ta` ? `தோராயமான GPS — அருகிலுள்ள அடையாளத்தைச் சேர்க்கவும்` : `Approximate GPS — add a nearby landmark`)
+                : geoStatus === `requesting`
+                  ? (a === `ta` ? `ஆம்புலன்ஸுக்காக உங்கள் இடத்தைப் பகிர அனுமதி வழங்கவும்…` : `Allow location access so the ambulance can find you…`)
+                  : geoStatus === `permission_denied`
+                    ? (a === `ta` ? `இட அனுமதி மறுக்கப்பட்டது — கைமுறை / தோராயமான இடம்` : `Location permission denied — manual / approximate`)
+                    : geoStatus === `timeout`
+                      ? (a === `ta` ? `GPS நேரம் முடிந்தது — கைமுறை / தோராயமான இடம்` : `GPS timed out — manual / approximate`)
+                      : (a === `ta` ? `GPS கிடைக்கவில்லை — கைமுறை / தோராயமான இடம்` : `GPS unavailable — manual / approximate`)}
+          </div>
+          <div className="opacity-80">
+            {geoStatus === `ok` && geoFix
+              ? <span className="font-mono tabular-nums">{geoFix.latitude.toFixed(5)}, {geoFix.longitude.toFixed(5)}{geoFix.accuracy != null ? ` · ±${Math.round(geoFix.accuracy)}m` : ``}</span>
+              : geoStatus === `poor_accuracy` && geoFix
+                ? <span className="font-mono tabular-nums">{geoFix.latitude.toFixed(5)}, {geoFix.longitude.toFixed(5)}{geoFix.accuracy != null ? ` · ±${Math.round(geoFix.accuracy)}m` : ` · accuracy unknown`} ({a === `ta` ? `தோராயம்` : `approx.`})</span>
+                : geoStatus === `requesting`
+                  ? (a === `ta` ? `GPS-க்காக காத்திருக்காமல் இப்போதே முதலுதவி மற்றும் கேள்விகளைத் தொடரலாம்.` : `You do not need to wait for GPS — continue first-aid and triage now.`)
+                  : (a === `ta` ? `அவசர கேள்விகள் நிறுத்தப்படாது. அருகிலுள்ள அடையாளம் / சாலை பெயரை கீழே எழுதவும்.` : `Triage is not blocked. Please enter a nearby landmark or road name below.`)}
+          </div>
+        </div>
+        <button type="button" onClick={requestBrowserLocation} className="px-2.5 py-1.5 rounded-lg bg-white border border-[#d0d5dd] text-[11px] font-semibold text-[#101828] hover:bg-[#f9fafb] whitespace-nowrap shrink-0">
+          {geoStatus === `ok` || geoStatus === `poor_accuracy`
+            ? (a === `ta` ? `புதுப்பி` : `Refresh GPS`)
+            : (a === `ta` ? `இடத்தைப் பகிர்` : `Share GPS`)}
+        </button>
+      </div>
+      {activeIsSimulated && <div className="text-[11px] font-medium text-[#92400e] pt-1 border-t border-[#f59e0b]/40">
+        {a === `ta` ? `தற்போது காட்டப்படுவது வாலாஜா மாதிரி இடம் (உண்மையான GPS அல்ல).` : `Active report currently uses the simulated Walajah demo fallback (not real GPS).`}
+      </div>}
+      {needsLandmark && <div className="pt-2 border-t border-[#f59e0b]/40 space-y-1.5">
+        <label htmlFor="gh-landmark-input" className="block text-[11px] font-semibold text-[#92400e]">
+          {a === `ta` ? `அருகிலுள்ள அடையாளம் / சாலை பெயர் (விருப்பத்திற்குரியது)` : `Nearby landmark / road name (optional)`}
+        </label>
+        <div className="flex gap-2">
+          <input id="gh-landmark-input" type="text" value={landmarkInput} onChange={ev => {
+            setLandmarkInput(ev.target.value);
+            setLandmarkSaved(!1);
+          }} placeholder={a === `ta` ? `எ.கா. NH-48, வாலாஜா சுங்கச்சாவடி அருகில்` : `e.g. Near Sriperumbudur bus stand, NH-48`} className="flex-1 px-3 py-2 rounded-lg border border-[#d0d5dd] bg-white text-xs text-[#101828]" maxLength={160} />
+          <button type="button" disabled={landmarkSaving || !landmarkInput.trim()} onClick={handleSaveLandmark} className="px-3 py-2 rounded-lg bg-[#175cd3] text-white text-xs font-semibold hover:bg-[#154eb3] disabled:opacity-50 whitespace-nowrap shrink-0">
+            {landmarkSaving ? `...` : a === `ta` ? `சேமி` : `Save`}
+          </button>
+        </div>
+        {landmarkSaved && <div className="text-[11px] font-semibold text-[#0b5d42]">{a === `ta` ? `அடையாளம் சேமிக்கப்பட்டது (கைமுறை / தோராயமான இடம்).` : `Landmark saved (marked manual / approximate).`}</div>}
+      </div>}
+    </div>}{<p className="text-xs text-[#475467] leading-relaxed">{a === `ta` ? `ஆம்புலன்ஸை வழிநடத்த உங்கள் உலாவி இடம் (அல்லது கைமுறை அடையாளம்) கட்டுப்பாட்டு அறையுடன் மட்டுமே பகிரப்படும். மருத்துவ விவரங்கள் தனிப்பட்டவை.` : `Browser location (or your manual landmark) is shared with dispatch to guide the ambulance. Medical details stay private: this screen shows no condition, no drug and no blood type.`}</p>}{S?.allergyWarning && <div className="flex items-start gap-2.5 p-3 rounded-lg bg-[#fef3c7] border border-[#f59e0b]/40 text-xs text-[#92400e]">{<Rt className="w-4 h-4 shrink-0 mt-0.5" />}{<div>{<span className="font-semibold">Medical details: </span>}{<span>{S.allergyWarning}</span>}</div>}</div>}{t?.simulated && <div className="p-2.5 rounded-lg bg-[#fef3c7] border border-[#f59e0b]/40 text-xs font-medium text-[#92400e]">SIMULATED — synthetic demo incident &amp; hospital data. {geoFix ? `Browser GPS is real.` : `No real crash, no real patient.`}</div>}</div>}{S ? s === 0 ? <section className="bg-white border border-[#e4e7ec] rounded-[14px] p-5 shadow-sm space-y-4">{<div className="flex items-center justify-between gap-2">{<div>{<h2 className="text-base font-bold text-[#101828]">{a === `ta` ? `முதலுதவி வழிகாட்டி (4 படிகள்)` : `First-aid guide (4 steps)`}</h2>}{<p className="text-xs text-[#667085] mt-0.5">{a === `ta` ? `செய்த படிகளைத் தொடவும்` : `Tap each step as you do it`}</p>}</div>}{<button type="button" onClick={function () {
             if (p(null), typeof window > `u` || !(`speechSynthesis` in window)) {
               p(a === `ta` ? `Tamil voice not available on this phone — please read the Tamil text below.` : `Speech voice not available on this phone — please read the text below.`);
               return;
@@ -1317,24 +1637,28 @@ function BystanderScreen({
             h(e.score), c(2);
           }} className={`w-full min-h-[56px] px-4 py-3.5 rounded-xl border text-left transition-colors flex items-center justify-between ${m === e.score ? `bg-[#eff4ff] border-[#175cd3] text-[#101828]` : `bg-white border-[#d0d5dd] hover:bg-[#f9fafb]`}`}>{<div>{<div className="text-sm font-semibold">{a === `ta` ? e.ta : e.en}</div>}{<div className="text-xs text-[#667085]">{a === `ta` ? e.en : e.ta}</div>}</div>}{<span className="font-mono text-sm font-semibold text-[#475467]">E{e.score}</span>}</button>)}</div>}</section> : s === 2 ? <section className="bg-white border border-[#e4e7ec] rounded-[14px] p-5 shadow-sm space-y-4">{<div className="flex items-center justify-between">{<span className="text-xs font-semibold text-[#175cd3]">Question 2 of 4</span>}{<button type="button" onClick={() => c(1)} className="inline-flex items-center gap-1 text-xs font-medium text-[#475467] hover:text-[#101828]">{<A className="w-3.5 h-3.5" />} Back</button>}</div>}{<h2 className="text-lg font-bold text-[#101828]">{a === `ta` ? `அவர்கள் பேசுகிறார்களா?` : `Are they speaking?`}</h2>}{<div className="space-y-2.5">{dt.map(e => <button type="button" onClick={() => {
             _(e.score), c(3);
-          }} className={`w-full min-h-[54px] px-4 py-3 rounded-xl border text-left transition-colors flex items-center justify-between ${g === e.score ? `bg-[#eff4ff] border-[#175cd3] text-[#101828]` : `bg-white border-[#d0d5dd] hover:bg-[#f9fafb]`}`}>{<div>{<div className="text-sm font-semibold">{a === `ta` ? e.ta : e.en}</div>}{<div className="text-xs text-[#667085]">{a === `ta` ? e.en : e.ta}</div>}</div>}{<span className="font-mono text-sm font-semibold text-[#475467]">V{e.score}</span>}</button>)}</div>}</section> : s === 3 ? <section className="bg-white border border-[#e4e7ec] rounded-[14px] p-5 shadow-sm space-y-4">{<div className="flex items-center justify-between">{<span className="text-xs font-semibold text-[#175cd3]">Question 3 of 4</span>}{<button type="button" onClick={() => c(2)} className="inline-flex items-center gap-1 text-xs font-medium text-[#475467] hover:text-[#101828]">{<A className="w-3.5 h-3.5" />} Back</button>}</div>}{<h2 className="text-lg font-bold text-[#101828]">{a === `ta` ? `அவர்கள் அசைகிறார்களா?` : `Are they moving?`}</h2>}{<div className="space-y-2.5">{ft.map(e => <button type="button" onClick={() => {
+          }} className={`w-full min-h-[54px] px-4 py-3.5 rounded-xl border text-left transition-colors flex items-center justify-between ${g === e.score ? `bg-[#eff4ff] border-[#175cd3] text-[#101828]` : `bg-white border-[#d0d5dd] hover:bg-[#f9fafb]`}`}>{<div>{<div className="text-sm font-semibold">{a === `ta` ? e.ta : e.en}</div>}{<div className="text-xs text-[#667085]">{a === `ta` ? e.en : e.ta}</div>}</div>}{<span className="font-mono text-sm font-semibold text-[#475467]">V{e.score}</span>}</button>)}</div>}</section> : s === 3 ? <section className="bg-white border border-[#e4e7ec] rounded-[14px] p-5 shadow-sm space-y-4">{<div className="flex items-center justify-between">{<span className="text-xs font-semibold text-[#175cd3]">Question 3 of 4</span>}{<button type="button" onClick={() => c(2)} className="inline-flex items-center gap-1 text-xs font-medium text-[#475467] hover:text-[#101828]">{<A className="w-3.5 h-3.5" />} Back</button>}</div>}{<h2 className="text-lg font-bold text-[#101828]">{a === `ta` ? `அவர்கள் அசைகிறார்களா?` : `Are they moving?`}</h2>}{<div className="space-y-2.5">{ft.map(e => <button type="button" onClick={() => {
             y(e.score), c(4);
-          }} className={`w-full min-h-[52px] px-4 py-3 rounded-xl border text-left transition-colors flex items-center justify-between ${v === e.score ? `bg-[#eff4ff] border-[#175cd3] text-[#101828]` : `bg-white border-[#d0d5dd] hover:bg-[#f9fafb]`}`}>{<div>{<div className="text-sm font-semibold">{a === `ta` ? e.ta : e.en}</div>}{<div className="text-xs text-[#667085]">{a === `ta` ? e.en : e.ta}</div>}</div>}{<span className="font-mono text-sm font-semibold text-[#475467]">M{e.score}</span>}</button>)}</div>}</section> : s === 4 ? <section className="bg-white border border-[#e4e7ec] rounded-[14px] p-5 shadow-sm space-y-4">{<div className="flex items-center justify-between">{<span className="text-xs font-semibold text-[#175cd3]">Question 4 of 4</span>}{<button type="button" onClick={() => c(3)} className="inline-flex items-center gap-1 text-xs font-medium text-[#475467] hover:text-[#101828]">{<A className="w-3.5 h-3.5" />} Back</button>}</div>}{<div>{<h2 className="text-lg font-bold text-[#101828]">{a === `ta` ? `ஆபத்து அறிகுறிகள்? (பொருந்தும் அனைத்தையும் தேர்ந்தெடுக்கவும்)` : `Danger signs? (tap all that apply)`}</h2>}</div>}{<div className="space-y-2.5">{pt.map(e => {
+          }} className={`w-full min-h-[52px] px-4 py-3.5 rounded-xl border text-left transition-colors flex items-center justify-between ${v === e.score ? `bg-[#eff4ff] border-[#175cd3] text-[#101828]` : `bg-white border-[#d0d5dd] hover:bg-[#f9fafb]`}`}>{<div>{<div className="text-sm font-semibold">{a === `ta` ? e.ta : e.en}</div>}{<div className="text-xs text-[#667085]">{a === `ta` ? e.en : e.ta}</div>}</div>}{<span className="font-mono text-sm font-semibold text-[#475467]">M{e.score}</span>}</button>)}</div>}</section> : s === 4 ? <section className="bg-white border border-[#e4e7ec] rounded-[14px] p-5 shadow-sm space-y-4">{<div className="flex items-center justify-between">{<span className="text-xs font-semibold text-[#175cd3]">Question 4 of 4</span>}{<button type="button" onClick={() => c(3)} className="inline-flex items-center gap-1 text-xs font-medium text-[#475467] hover:text-[#101828]">{<A className="w-3.5 h-3.5" />} Back</button>}</div>}{<div>{<h2 className="text-lg font-bold text-[#101828]">{a === `ta` ? `ஆபத்து அறிகுறிகள்? (பொருந்தும் அனைத்தையும் தேர்ந்தெடுக்கவும்)` : `Danger signs? (tap all that apply)`}</h2>}</div>}{<div className="space-y-2.5">{pt.map(e => {
             let t = b[e.key];
             return <button type="button" onClick={() => x(t => ({
               ...t,
               [e.key]: !t[e.key]
             }))} className={`w-full min-h-[56px] px-4 py-3.5 rounded-xl border text-left transition-colors flex items-center justify-between ${t ? `bg-[#fef3f2] border-[#d92d20] text-[#101828]` : `bg-white border-[#d0d5dd] hover:bg-[#f9fafb]`}`}>{<div>{<div className="text-sm font-semibold">{a === `ta` ? e.ta : e.en}</div>}{<div className="text-xs text-[#667085]">{a === `ta` ? e.en : e.ta}</div>}</div>}{<span className={`w-6 h-6 rounded-md border flex items-center justify-center shrink-0 ${t ? `bg-[#d92d20] border-[#d92d20] text-white` : `bg-white border-[#98a2b3]`}`}>{t && <Xe className="w-4 h-4" />}</span>}</button>;
           })}</div>}{<button type="button" disabled={n} onClick={async function () {
-          let e = u.filter(Boolean).length;
+          let e = u.filter(Boolean).length,
+            lm = landmarkInput.trim();
           await i({
             eye: m,
             verbal: g,
             motor: v,
             ...b,
-            guideStepsDone: e
+            guideStepsDone: e,
+            ...(lm ? {
+              manualLandmark: lm
+            } : {})
           }), c(5);
-        }} className="w-full min-h-[54px] px-5 py-4 rounded-xl bg-[#12805c] text-white text-base font-bold hover:bg-[#0e684b] disabled:opacity-50">{n ? `Working...` : a === `ta` ? `கட்டுப்பாட்டு அறைக்கு அனுப்பு` : `Send to dispatch`}</button>}</section> : <section className="bg-white border border-[#e4e7ec] rounded-[14px] p-5 shadow-sm space-y-4">{<div className="p-4 rounded-xl bg-[#ecfdf3] border border-[#12805c]/40 space-y-2">{<div className="text-base font-bold text-[#0b5d42]">Sent. Ambulance dispatched to this location.</div>}{C?.blocked ? <p className="text-sm text-[#101828] leading-relaxed">Destination is being decided by dispatch — ambulance is already coming to you. Keep pressing on bleeding.</p> : C?.destination ? <p className="text-sm text-[#101828] leading-relaxed">Destination hospital: {<span className="font-bold">{C.destination.name}</span>} · ETA {C.destination.etaMinutes} min. Keep pressing firmly on bleeding until the ambulance arrives.</p> : <p className="text-sm text-[#101828]">Ambulance is coming to your location. Keep pressing firmly on bleeding.</p>}</div>}{<div className="p-3.5 rounded-lg bg-[#f6f7f9] border border-[#e4e7ec] text-xs text-[#475467] leading-relaxed">{<span className="font-semibold text-[#101828]">Good Samaritan note: </span>}Under India's Motor Vehicles Act Sec. 134A (2019 amendment), bystanders who help crash victims in good faith are protected from civil and criminal liability. This is general guidance, not legal advice.</div>}{<button type="button" onClick={() => c(0)} className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-white border border-[#d0d5dd] text-sm font-semibold text-[#101828] hover:bg-[#f9fafb]">Back to first-aid guide</button>}</section> : <div className="bg-white border border-[#e4e7ec] rounded-[14px] p-6 shadow-sm text-center space-y-4">{<h2 className="text-lg font-semibold text-[#101828]">{a === `ta` ? `விபத்து அறிக்கையைத் தொடங்கவும்` : `No active crash report yet`}</h2>}{<p className="text-sm text-[#475467]">{a === `ta` ? `முதலுதவி வழிகாட்டியையும் ஆம்புலன்ஸ் உதவியையும் தொடங்க கீழே அழுத்தவும்.` : `Tap below to start the first-aid guide and alert dispatch.`}</p>}{<button type="button" disabled={n} onClick={() => r(e)} className="w-full min-h-[54px] px-5 py-4 rounded-xl bg-[#d92d20] text-white text-base font-bold hover:bg-[#b42318] disabled:opacity-50">{n ? `Working...` : a === `ta` ? `தொடங்கு: விபத்தை இங்கே தெரிவிக்கவும்` : `Start: report crash here`}</button>}</div>}</main>}{<div className="fixed bottom-0 left-0 right-0 z-40 bg-white/95 border-t border-[#e4e7ec] px-4 py-2.5">{<div className="max-w-[560px] mx-auto">{<a href="tel:112" className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-[#d92d20] text-white text-base font-bold flex items-center justify-center gap-2 hover:bg-[#b42318]">{<Te className="w-5 h-5" />}CALL 112</a>}</div>}</div>}</div>;
+        }} className="w-full min-h-[54px] px-5 py-4 rounded-xl bg-[#12805c] text-white text-base font-bold hover:bg-[#0e684b] disabled:opacity-50">{n ? `Working...` : a === `ta` ? `கட்டுப்பாட்டு அறைக்கு அனுப்பு` : `Send to dispatch`}</button>}</section> : <section className="bg-white border border-[#e4e7ec] rounded-[14px] p-5 shadow-sm space-y-4">{<div className="p-4 rounded-xl bg-[#ecfdf3] border border-[#12805c]/40 space-y-2">{<div className="text-base font-bold text-[#0b5d42]">Sent. Ambulance dispatched to this location.</div>}{C?.blocked ? <p className="text-sm text-[#101828] leading-relaxed">Destination is being decided by dispatch — ambulance is already coming to you. Keep pressing on bleeding.</p> : C?.destination ? <p className="text-sm text-[#101828] leading-relaxed">Destination hospital: {<span className="font-bold">{C.destination.name}</span>} · ETA {C.destination.etaMinutes} min. Keep pressing firmly on bleeding until the ambulance arrives.</p> : <p className="text-sm text-[#101828]">Ambulance is coming to your location. Keep pressing firmly on bleeding.</p>}</div>}{<div className="p-3.5 rounded-lg bg-[#f6f7f9] border border-[#e4e7ec] text-xs text-[#475467] leading-relaxed">{<span className="font-semibold text-[#101828]">Good Samaritan note: </span>}Under India's Motor Vehicles Act Sec. 134A (2019 amendment), bystanders who help crash victims in good faith are protected from civil and criminal liability. This is general guidance, not legal advice.</div>}{<button type="button" onClick={() => c(0)} className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-white border border-[#d0d5dd] text-sm font-semibold text-[#101828] hover:bg-[#f9fafb]">Back to first-aid guide</button>}</section> : <div className="bg-white border border-[#e4e7ec] rounded-[14px] p-6 shadow-sm text-center space-y-4">{<h2 className="text-lg font-semibold text-[#101828]">{a === `ta` ? `விபத்து அறிக்கையைத் தொடங்கவும்` : `No active crash report yet`}</h2>}{<p className="text-sm text-[#475467]">{a === `ta` ? `முதலுதவி வழிகாட்டியையும் ஆம்புலன்ஸ் உதவியையும் தொடங்க கீழே அழுத்தவும்.` : `Tap below to start the first-aid guide and alert dispatch.`}</p>}{<button type="button" disabled={n} onClick={() => r(e, buildStartLocationPayload())} className="w-full min-h-[54px] px-5 py-4 rounded-xl bg-[#d92d20] text-white text-base font-bold hover:bg-[#b42318] disabled:opacity-50">{n ? `Working...` : a === `ta` ? `தொடங்கு: விபத்தை இங்கே தெரிவிக்கவும்` : `Start: report crash here`}</button>}</div>}</main>}{<div className="fixed bottom-0 left-0 right-0 z-40 bg-white/95 border-t border-[#e4e7ec] px-4 py-2.5">{<div className="max-w-[560px] mx-auto">{<a href="tel:112" className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-[#d92d20] text-white text-base font-bold flex items-center justify-center gap-2 hover:bg-[#b42318]">{<Te className="w-5 h-5" />}CALL 112</a>}</div>}</div>}</div>;
 }
 var mapCenter = {
   x: 50,
@@ -1357,7 +1681,7 @@ function CorridorMap({
     u = s(mapCenter.x),
     d = c(mapCenter.y),
     f = r ? e.find(e => e.id === r) ?? null : null;
-  return <div className="bg-white border border-[#e4e7ec] rounded-[14px] overflow-hidden">{<div className="flex items-center justify-between px-4 py-3 border-b border-[#e4e7ec]">{<h3 className="text-sm font-semibold text-[#101828]">Schematic corridor map</h3>}{<span className="text-xs text-[#667085]">Simulated · not a real map</span>}</div>}{<div className="p-3 bg-[#f9fafb]">{<svg viewBox="0 0 600 300" className="w-full h-auto rounded-lg bg-[#f2f4f7] border border-[#e4e7ec]" role="img" aria-label="Simulated schematic map showing crash point, hospitals, and ambulance positions">{<defs>{<pattern id="gh-grid" width="40" height="40" patternUnits="userSpaceOnUse">{<path d="M 40 0 L 0 0 0 40" fill="none" stroke="#e4e7ec" strokeWidth="1" />}</pattern>}</defs>}{<rect width="600" height="300" fill="url(#gh-grid)" />}{<path d="M 0 185 Q 190 150 300 150 T 600 115" fill="none" stroke="#cbd5e1" strokeWidth="8" strokeLinecap="round" />}{<path d="M 0 185 Q 190 150 300 150 T 600 115" fill="none" stroke="#ffffff" strokeWidth="1.5" strokeDasharray="6 6" />}{<text x="16" y="172" fontSize="10" fill="#667085" fontFamily="IBM Plex Mono, monospace">NH-48 corridor</text>}{n && f && <line x1={u} y1={d} x2={s(f.x)} y2={c(f.y)} stroke="#12805c" strokeWidth="2.5" strokeDasharray="6 4" />}{e.map(e => {
+  return <div className="bg-white border border-[#e4e7ec] rounded-[14px] overflow-hidden">{<div className="flex items-center justify-between px-4 py-3 border-b border-[#e4e7ec]">{<h3 className="text-sm font-semibold text-[#101828]">Schematic corridor map</h3>}{<span className="text-xs text-[#667085]">{n?.isRealGps ? `Schematic · use map link for GPS` : `Simulated · not a real map`}</span>}</div>}{<div className="p-3 bg-[#f9fafb]">{<svg viewBox="0 0 600 300" className="w-full h-auto rounded-lg bg-[#f2f4f7] border border-[#e4e7ec]" role="img" aria-label="Simulated schematic map showing crash point, hospitals, and ambulance positions">{<defs>{<pattern id="gh-grid" width="40" height="40" patternUnits="userSpaceOnUse">{<path d="M 40 0 L 0 0 0 40" fill="none" stroke="#e4e7ec" strokeWidth="1" />}</pattern>}</defs>}{<rect width="600" height="300" fill="url(#gh-grid)" />}{<path d="M 0 185 Q 190 150 300 150 T 600 115" fill="none" stroke="#cbd5e1" strokeWidth="8" strokeLinecap="round" />}{<path d="M 0 185 Q 190 150 300 150 T 600 115" fill="none" stroke="#ffffff" strokeWidth="1.5" strokeDasharray="6 6" />}{<text x="16" y="172" fontSize="10" fill="#667085" fontFamily="IBM Plex Mono, monospace">NH-48 corridor</text>}{n && f && <line x1={u} y1={d} x2={s(f.x)} y2={c(f.y)} stroke="#12805c" strokeWidth="2.5" strokeDasharray="6 4" />}{e.map(e => {
           let t = s(e.x),
             n = c(e.y),
             i = e.id === r;
@@ -1445,7 +1769,53 @@ function DispatchScreen({
       hospitalName: w.hospitalName ?? _?.destination?.name ?? w.hospitalId,
       acknowledgedAt: w.acknowledgedAt
     } : null;
-  return <div className="max-w-[1100px] mx-auto px-4 sm:px-6 py-6 space-y-5">{<div className="flex flex-wrap items-center justify-between gap-3">{<div>{<h1 className="text-2xl font-bold text-[#101828]">Dispatch</h1>}{<p className="text-xs text-[#667085] mt-0.5">Control room view · Right Hospital Router & live ambulance dispatch</p>}</div>}{<div className="flex flex-wrap items-center gap-2">{<button type="button" disabled={t} onClick={r} className="px-4 py-2 rounded-lg bg-[#12805c] text-white text-xs font-semibold hover:bg-[#0e684b] disabled:opacity-50 whitespace-nowrap shrink-0">Replay</button>}{<button type="button" disabled={t} onClick={i} className="px-4 py-2 rounded-lg bg-[#d92d20] text-white text-xs font-semibold hover:bg-[#b42318] disabled:opacity-50 whitespace-nowrap shrink-0">Replay blocked case</button>}{<button type="button" disabled={t} onClick={a} className="px-4 py-2 rounded-lg bg-white border border-[#d0d5dd] text-[#344054] text-xs font-semibold hover:bg-[#f9fafb] disabled:opacity-50 whitespace-nowrap shrink-0">Reset</button>}</div>}</div>}{e?.supervisorAlarm && <div role="alert" className="p-4 rounded-[14px] bg-[#d92d20] text-white flex items-center gap-3 shadow-sm">{<Be className="w-5 h-5 shrink-0" />}{<div className="text-sm font-semibold">SUPERVISOR ALARM — Escalation timed out without district reply. System auto-defaulted to the nearest fresh stabilising hospital (stabilise-then-transfer).</div>}</div>}{h ? <Fragment>{<div className="grid grid-cols-1 lg:grid-cols-5 gap-5">{<section className="lg:col-span-3 bg-white border border-[#e4e7ec] rounded-[14px] p-5 shadow-sm space-y-4">{<div className="flex flex-wrap items-start justify-between gap-3">{<div>{<div className="flex flex-wrap items-center gap-2 text-xs text-[#667085]">{<span className="font-mono font-semibold text-[#101828]">{h.id}</span>}{<span aria-hidden="true">·</span>}{<span>{h.location}</span>}{<span aria-hidden="true">·</span>}{<span>{h.patientAge}</span>}{h.bloodGroup && <Fragment>{<span aria-hidden="true">·</span>}{<span className="font-mono font-semibold text-[#101828]">Blood {h.bloodGroup}{h.bloodGroupAssumed ? ` (assumed)` : ``}</span>}</Fragment>}</div>}{<h2 className="text-base font-semibold text-[#101828] mt-1">{h.mechanism}</h2>}</div>}{g && <SeverityPill severity={g.severity} />}</div>}{g ? <div className="space-y-1.5 text-sm text-[#344054]">{<div>{<span className="font-semibold">GCS-style {g.score}/15</span>} {<span className="font-mono text-xs text-[#667085]">(E{g.eye} V{g.verbal} M{g.motor})</span>}{g.redFlagOverride && <span className="ml-2 text-xs font-semibold text-[#d92d20]">red-flag override</span>}</div>}{<div className="text-xs text-[#475467]">Red flags: {g.redFlags.length > 0 ? g.redFlags.join(` · `) : `None reported`}</div>}{g.extraAmbulanceRequested && <div className="text-xs font-semibold text-[#dc8a03]">Extra ambulance requested (multiple patients)</div>}</div> : <p className="text-sm text-[#667085]">Waiting for bystander triage answers from QR screen...</p>}{<div className="pt-3 border-t border-[#e4e7ec] grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">{<div>{<div className="text-xs text-[#667085]">Assigned ambulance</div>}{<div className="font-semibold text-[#101828] mt-0.5 flex flex-wrap items-center gap-2">{<span className="font-mono">{b ? b.id : `Unassigned`}</span>}{x && <span className={`font-mono text-xs font-semibold ${S ? `text-[#12805c]` : `text-[#175cd3]`}`}>{x}</span>}</div>}</div>}{<div>{<div className="text-xs text-[#667085]">Destination</div>}{_?.blocked || h.destinationPending ? <div className="font-semibold text-[#d92d20] mt-0.5">PENDING — ambulance still goes to scene</div> : _?.destination ? <div className="font-semibold text-[#12805c] mt-0.5">{_.destination.name} ({_.destination.etaMinutes}m)</div> : <div className="font-medium text-[#667085] mt-0.5">Awaiting triage</div>}</div>}</div>}{ee ? <div role="status" className="p-3 rounded-lg bg-[#ecfdf3] border border-[#12805c]/40 flex flex-wrap items-center justify-between gap-2 text-xs text-[#0b5d42]">{<div className="flex items-center gap-2 font-semibold">{<Se className="w-4 h-4 shrink-0" />}{<span>{ee.hospitalName} acknowledged — trauma team preparing</span>}</div>}{<span className="font-mono tabular-nums text-[#0b5d42]/90 whitespace-nowrap">{function (e) {
+  return <div className="max-w-[1100px] mx-auto px-4 sm:px-6 py-6 space-y-5">{<div className="flex flex-wrap items-center justify-between gap-3">{<div>{<h1 className="text-2xl font-bold text-[#101828]">Dispatch</h1>}{<p className="text-xs text-[#667085] mt-0.5">Control room view · Right Hospital Router & live ambulance dispatch</p>}</div>}{<div className="flex flex-wrap items-center gap-2">{<button type="button" disabled={t} onClick={r} className="px-4 py-2 rounded-lg bg-[#12805c] text-white text-xs font-semibold hover:bg-[#0e684b] disabled:opacity-50 whitespace-nowrap shrink-0">Replay</button>}{<button type="button" disabled={t} onClick={i} className="px-4 py-2 rounded-lg bg-[#d92d20] text-white text-xs font-semibold hover:bg-[#b42318] disabled:opacity-50 whitespace-nowrap shrink-0">Replay blocked case</button>}{<button type="button" disabled={t} onClick={a} className="px-4 py-2 rounded-lg bg-white border border-[#d0d5dd] text-[#344054] text-xs font-semibold hover:bg-[#f9fafb] disabled:opacity-50 whitespace-nowrap shrink-0">Reset</button>}</div>}</div>}{e?.supervisorAlarm && <div role="alert" className="p-4 rounded-[14px] bg-[#d92d20] text-white flex items-center gap-3 shadow-sm">{<Be className="w-5 h-5 shrink-0" />}{<div className="text-sm font-semibold">SUPERVISOR ALARM — Escalation timed out without district reply. System auto-defaulted to the nearest fresh stabilising hospital (stabilise-then-transfer).</div>}</div>}{h ? <Fragment>{<div className="grid grid-cols-1 lg:grid-cols-5 gap-5">{<section className="lg:col-span-3 bg-white border border-[#e4e7ec] rounded-[14px] p-5 shadow-sm space-y-4">{<div className="flex flex-wrap items-start justify-between gap-3">{<div>{<div className="flex flex-wrap items-center gap-2 text-xs text-[#667085]">{<span className="font-mono font-semibold text-[#101828]">{h.id}</span>}{<span aria-hidden="true">·</span>}{<span>{h.location}</span>}{<span aria-hidden="true">·</span>}{<span>{h.patientAge}</span>}{h.bloodGroup && <Fragment>{<span aria-hidden="true">·</span>}{<span className="font-mono font-semibold text-[#101828]">Blood {h.bloodGroup}{h.bloodGroupAssumed ? ` (assumed)` : ``}</span>}</Fragment>}</div>}{<h2 className="text-base font-semibold text-[#101828] mt-1">{h.mechanism}</h2>}</div>}{g && <SeverityPill severity={g.severity} />}</div>}{g ? <div className="space-y-1.5 text-sm text-[#344054]">{<div>{<span className="font-semibold">GCS-style {g.score}/15</span>} {<span className="font-mono text-xs text-[#667085]">(E{g.eye} V{g.verbal} M{g.motor})</span>}{g.redFlagOverride && <span className="ml-2 text-xs font-semibold text-[#d92d20]">red-flag override</span>}</div>}{<div className="text-xs text-[#475467]">Red flags: {g.redFlags.length > 0 ? g.redFlags.join(` · `) : `None reported`}</div>}{g.extraAmbulanceRequested && <div className="text-xs font-semibold text-[#dc8a03]">Extra ambulance requested (multiple patients)</div>}</div> : <p className="text-sm text-[#667085]">Waiting for bystander triage answers from QR screen...</p>}{(() => {
+              let src = h.locationSource || `simulated`,
+                isGps = src === `gps` || src === `gps_approximate`,
+                isApproxGps = src === `gps_approximate`,
+                isManual = src === `manual`,
+                isSim = src === `simulated`,
+                mapHref = safeHttpsUrl(h.mapUrl),
+                badgeCls = src === `gps`
+                  ? `bg-[#ecfdf3] border-[#12805c]/40 text-[#0b5d42]`
+                  : src === `case`
+                    ? `bg-[#eff4ff] border-[#175cd3]/30 text-[#175cd3]`
+                    : `bg-[#fef3c7] border-[#f59e0b]/40 text-[#92400e]`,
+                badgeLabel = src === `gps`
+                  ? `LIVE GPS`
+                  : isApproxGps
+                    ? `APPROXIMATE GPS`
+                    : isManual
+                      ? `MANUAL / APPROXIMATE`
+                      : src === `case`
+                        ? `CASE REPLAY`
+                        : `SIMULATED DEMO FALLBACK`;
+              return <div className="pt-3 border-t border-[#e4e7ec] space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[#667085]">Scene location</span>
+                    <span className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold ${badgeCls}`}>{badgeLabel}</span>
+                  </div>
+                  {mapHref && <a href={mapHref} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#eff4ff] border border-[#175cd3]/30 text-[#175cd3] font-semibold hover:bg-[#f2f4f7] whitespace-nowrap shrink-0">
+                    {isGps
+                      ? `Open map for ${b ? b.id : `ambulance`}${isApproxGps ? ` (approx.)` : ``}`
+                      : isManual
+                        ? `Search landmark on map (approx.)`
+                        : isSim
+                          ? `Open simulated demo pin`
+                          : `Open case pin on map`}
+                  </a>}
+                </div>
+                {h.origin ? <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[#344054]">
+                  <span className="font-mono tabular-nums font-semibold">{h.origin.lat.toFixed(5)}, {h.origin.lon.toFixed(5)}</span>
+                  {h.locationAccuracyM != null && <span className="font-mono tabular-nums text-[#475467]">±{Math.round(h.locationAccuracyM)} m accuracy</span>}
+                  {h.locationTimestamp && <span className="font-mono tabular-nums text-[#667085]">captured {formatShortTime(h.locationTimestamp)}</span>}
+                  {isSim && <span className="text-[#92400e] font-medium">Walajah demo origin (simulated — not real GPS)</span>}
+                  {isApproxGps && <span className="text-[#92400e] font-medium">Poor GPS accuracy — confirm landmark</span>}
+                </div> : <div className="text-[#92400e] font-medium">No GPS coordinates ({h.locationStatus || `unavailable`}) — manual / approximate location only</div>}
+                {h.manualLandmark && <div className="text-[#344054]"><span className="font-semibold">Landmark: </span>{h.manualLandmark}</div>}
+              </div>;
+            })()}{<div className="pt-3 border-t border-[#e4e7ec] grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">{<div>{<div className="text-xs text-[#667085]">Assigned ambulance</div>}{<div className="font-semibold text-[#101828] mt-0.5 flex flex-wrap items-center gap-2">{<span className="font-mono">{b ? b.id : `Unassigned`}</span>}{x && <span className={`font-mono text-xs font-semibold ${S ? `text-[#12805c]` : `text-[#175cd3]`}`}>{x}</span>}</div>}</div>}{<div>{<div className="text-xs text-[#667085]">Destination</div>}{_?.blocked || h.destinationPending ? <div className="font-semibold text-[#d92d20] mt-0.5">PENDING — ambulance still goes to scene</div> : _?.destination ? <div className="font-semibold text-[#12805c] mt-0.5">{_.destination.name} ({_.destination.etaMinutes}m)</div> : <div className="font-medium text-[#667085] mt-0.5">Awaiting triage</div>}</div>}</div>}{ee ? <div role="status" className="p-3 rounded-lg bg-[#ecfdf3] border border-[#12805c]/40 flex flex-wrap items-center justify-between gap-2 text-xs text-[#0b5d42]">{<div className="flex items-center gap-2 font-semibold">{<Se className="w-4 h-4 shrink-0" />}{<span>{ee.hospitalName} acknowledged — trauma team preparing</span>}</div>}{<span className="font-mono tabular-nums text-[#0b5d42]/90 whitespace-nowrap">{function (e) {
                 try {
                   return new Date(e).toLocaleTimeString(`en-IN`, {
                     hour: `2-digit`,
@@ -1698,7 +2068,11 @@ function App() {
   async function w() {
     manualResetRef.current = !0, autoReplayedRef.current = !0, await x(() => api.reset(t.screen === `admin` ? `admin` : `dispatch`));
   }
-  if (t.screen === `qr`) return <Fragment>{u && <div className="max-w-[560px] mx-auto px-4 pt-3">{<div className="p-3 rounded-lg bg-[#fef3f2] border border-[#fecdca] text-sm text-[#b42318]">{u}</div>}</div>}{<BystanderScreen token={t.token} state={r} busy={s} onStartIncident={e => x(() => api.createIncident(e, `bystander`))} onSubmitTriage={e => x(() => api.submitTriage({ ...e, token: r?.incident?.qrToken ?? t.token }, `bystander`))} />}</Fragment>;
+  if (t.screen === `qr`) return <Fragment>{u && <div className="max-w-[560px] mx-auto px-4 pt-3">{<div className="p-3 rounded-lg bg-[#fef3f2] border border-[#fecdca] text-sm text-[#b42318]">{u}</div>}</div>}{<BystanderScreen token={t.token} state={r} busy={s} onStartIncident={(tok, loc) => x(() => api.createIncident(tok, `bystander`, loc))} onSubmitTriage={e => x(() => api.submitTriage({ ...e, token: r?.incident?.qrToken ?? t.token }, `bystander`))} onUpdateLocation={async payload => {
+    let next = await api.updateLocation(payload, `bystander`);
+    i(next);
+    return next;
+  }} />}</Fragment>;
   let ee = [{
     label: `Home`,
     href: `#/`,

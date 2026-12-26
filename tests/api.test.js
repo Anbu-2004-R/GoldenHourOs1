@@ -831,3 +831,158 @@ test('Item 7: unauthenticated POST /incidents and GET /incidents/current return 
   await env.close();
 });
 
+test('geolocation: valid GPS coordinates stored with accuracy, timestamp, mapUrl, and preserved privacy', async () => {
+  const env = await boot({ allowDemoRoleHeader: false });
+  const fixTs = Date.now() - 2000;
+  const created = await env.call('POST', '/incidents', {
+    body: {
+      token: 'gps-valid-01',
+      latitude: 13.08268,
+      longitude: 80.27072,
+      accuracy: 18.4,
+      timestamp: fixTs
+    }
+  });
+  assert.equal(created.status, 201);
+  // Bystander response includes real GPS metadata without leaking blood or staff-only fields.
+  assert.equal(created.body.incident.locationSource, 'gps');
+  assert.equal(created.body.incident.locationStatus, 'ok');
+  assert.equal(created.body.incident.isRealGps, true);
+  assert.equal(created.body.incident.isApproximate, false);
+  assert.equal(created.body.incident.isSimulatedLocation, false);
+  assert.equal(created.body.incident.origin.lat, 13.08268);
+  assert.equal(created.body.incident.origin.lon, 80.27072);
+  assert.equal(created.body.incident.locationAccuracyM, 18.4);
+  assert.equal(created.body.incident.locationTimestamp, fixTs);
+  assert.equal(created.body.incident.routingSet, null, 'demo Walajah OSRM drives are not attached to real GPS coords');
+  assert.match(created.body.incident.mapUrl, /^https:\/\/www\.google\.com\/maps\?q=13\.08268%2C80\.27072$/);
+  assert.equal(/blood/i.test(JSON.stringify(created.body)), false, 'bystander wall still blocks blood fields');
+
+  // Triage succeeds immediately with existing routing rules intact.
+  const tri = await env.call('POST', '/incidents/current/triage', {
+    body: { token: 'gps-valid-01', eye: 3, verbal: 1, motor: 2, severeBleeding: true, guideStepsDone: 2 }
+  });
+  assert.equal(tri.status, 200);
+  assert.equal(tri.body.routing.destination.name, 'CMC Vellore Ranipet Campus');
+
+  // Dispatch sees full location, accuracy, timestamp, provenance, and map link.
+  const dispAuth = await env.call('POST', '/auth/demo', { body: { role: 'dispatch' } });
+  const dispState = await env.call('GET', '/state?role=dispatch', { token: dispAuth.body.token });
+  assert.equal(dispState.status, 200);
+  assert.equal(dispState.body.incident.locationSource, 'gps');
+  assert.equal(dispState.body.incident.locationAccuracyM, 18.4);
+  assert.equal(dispState.body.incident.locationTimestamp, fixTs);
+  assert.equal(dispState.body.incident.origin.lat, 13.08268);
+  assert.equal(dispState.body.incident.origin.lon, 80.27072);
+  assert.match(dispState.body.incident.provenance.location, /real browser GPS fix/);
+  assert.match(dispState.body.incident.mapUrl, /^https:\/\/www\.google\.com\/maps\?q=13\.08268%2C80\.27072$/);
+  assert.equal(dispState.body.incident.ambulanceId, 'AMB-07');
+  await env.close();
+});
+
+test('geolocation: poor accuracy GPS is marked approximate and accepts a landmark without dropping coordinates', async () => {
+  const env = await boot();
+  const created = await env.call('POST', '/incidents', {
+    body: {
+      token: 'gps-poor-01',
+      latitude: 12.9685,
+      longitude: 79.9479,
+      accuracy: 420,
+      timestamp: Date.now()
+    }
+  });
+  assert.equal(created.status, 201);
+  assert.equal(created.body.incident.locationSource, 'gps_approximate');
+  assert.equal(created.body.incident.locationStatus, 'poor_accuracy');
+  assert.equal(created.body.incident.isRealGps, true);
+  assert.equal(created.body.incident.isApproximate, true);
+  assert.equal(created.body.incident.locationAccuracyM, 420);
+
+  // Enriching with a manual landmark keeps the approximate GPS coordinates.
+  const enriched = await env.call('PATCH', '/incidents/current/location', {
+    body: { token: 'gps-poor-01', manualLandmark: 'Near Sriperumbudur toll gate', locationSource: 'manual' }
+  });
+  assert.equal(enriched.status, 200);
+  assert.equal(enriched.body.incident.locationSource, 'gps_approximate');
+  assert.equal(enriched.body.incident.origin.lat, 12.9685);
+  assert.equal(enriched.body.incident.manualLandmark, 'Near Sriperumbudur toll gate');
+  assert.match(enriched.body.incident.location, /Near Sriperumbudur toll gate/);
+  await env.close();
+});
+
+test('geolocation: denied/unavailable fallback never uses simulated Walajah origin and never blocks triage', async () => {
+  const env = await boot();
+  const created = await env.call('POST', '/incidents', {
+    body: {
+      token: 'gps-denied-01',
+      locationSource: 'manual',
+      locationStatus: 'permission_denied',
+      manualLandmark: 'Opposite Kanchipuram bypass junction, NH-48'
+    }
+  });
+  assert.equal(created.status, 201);
+  assert.equal(created.body.incident.locationSource, 'manual');
+  assert.equal(created.body.incident.locationStatus, 'permission_denied');
+  assert.equal(created.body.incident.isRealGps, false);
+  assert.equal(created.body.incident.isApproximate, true);
+  assert.equal(created.body.incident.isSimulatedLocation, false);
+  assert.equal(created.body.incident.origin, null, 'must never fake Walajah demo coordinates');
+  assert.equal(created.body.incident.routingSet, null);
+  assert.equal(created.body.incident.manualLandmark, 'Opposite Kanchipuram bypass junction, NH-48');
+  assert.match(created.body.incident.mapUrl, /^https:\/\/www\.google\.com\/maps\/search\/\?api=1&query=/);
+
+  // Triage proceeds immediately without GPS.
+  const tri = await env.call('POST', '/incidents/current/triage', {
+    body: { token: 'gps-denied-01', eye: 4, verbal: 2, motor: 3, severeBleeding: false, guideStepsDone: 1 }
+  });
+  assert.equal(tri.status, 200);
+  assert.equal(tri.body.triage.severity, 'SERIOUS');
+  assert.equal(tri.body.incident.ambulanceId, 'AMB-07');
+
+  // Demo incident without GPS/manual fields still keeps simulated Walajah fallback clearly labelled.
+  const demo = await env.call('POST', '/incidents', { body: { token: 'demo-fallback-01' } });
+  assert.equal(demo.status, 201);
+  assert.equal(demo.body.incident.locationSource, 'simulated');
+  assert.equal(demo.body.incident.locationStatus, 'simulated_fallback');
+  assert.equal(demo.body.incident.isSimulatedLocation, true);
+  assert.equal(demo.body.incident.isRealGps, false);
+  assert.match(demo.body.incident.location, /Walajah toll plaza/);
+  await env.close();
+});
+
+test('geolocation: invalid coordinates, accuracy, timestamp, and mismatched token updates are rejected', async () => {
+  const env = await boot();
+  assert.equal((await env.call('POST', '/incidents', { body: { latitude: 91, longitude: 80.2 } })).status, 400);
+  assert.equal((await env.call('POST', '/incidents', { body: { latitude: 13.0, longitude: -181 } })).status, 400);
+  assert.equal((await env.call('POST', '/incidents', { body: { latitude: 13.0 } })).status, 400);
+  assert.equal((await env.call('POST', '/incidents', { body: { latitude: '13.0', longitude: 80.2 } })).status, 400);
+  assert.equal((await env.call('POST', '/incidents', { body: { latitude: null, longitude: 80.2 } })).status, 400);
+  assert.equal((await env.call('POST', '/incidents', { body: { latitude: 13.0, longitude: 80.2, accuracy: -5 } })).status, 400);
+  assert.equal((await env.call('POST', '/incidents', { body: { latitude: 13.0, longitude: 80.2, accuracy: 'bad' } })).status, 400);
+  assert.equal((await env.call('POST', '/incidents', { body: { latitude: 13.0, longitude: 80.2, accuracy: 10, timestamp: -100 } })).status, 400);
+  assert.equal((await env.call('POST', '/incidents', { body: { accuracy: 10 } })).status, 400);
+  assert.equal((await env.call('POST', '/incidents', { body: { locationSource: 'telepathy' } })).status, 400);
+  assert.equal((await env.call('POST', '/incidents', { body: { origin: { lat: '', lon: 79 } } })).status, 400);
+
+  // Late non-blocking GPS update enforces QR token ownership and coordinate validation.
+  const pending = await env.call('POST', '/incidents', {
+    body: { token: 'late-gps-01', locationSource: 'manual', locationStatus: 'pending' }
+  });
+  assert.equal(pending.status, 201);
+  assert.equal((await env.call('PATCH', '/incidents/current/location', { body: { latitude: 13.0, longitude: 80.2, accuracy: 12 } })).status, 401);
+  assert.equal((await env.call('PATCH', '/incidents/current/location', { body: { token: 'wrong-qr', latitude: 13.0, longitude: 80.2, accuracy: 12 } })).status, 403);
+  assert.equal((await env.call('PATCH', '/incidents/current/location', { body: { token: 'late-gps-01', latitude: 200, longitude: 80.2, accuracy: 12 } })).status, 400);
+
+  const updated = await env.call('PATCH', '/incidents/current/location', {
+    body: { token: 'late-gps-01', latitude: 12.95, longitude: 79.94, accuracy: 25, timestamp: Date.now() }
+  });
+  assert.equal(updated.status, 200);
+  assert.equal(updated.body.incident.locationSource, 'gps');
+  assert.equal(updated.body.incident.origin.lat, 12.95);
+  assert.equal(updated.body.incident.origin.lon, 79.94);
+  assert.equal(updated.body.incident.locationAccuracyM, 25);
+  assert.equal(/blood/i.test(JSON.stringify(updated.body)), false);
+  await env.close();
+});
+
+

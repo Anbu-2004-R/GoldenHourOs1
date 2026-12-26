@@ -72,7 +72,13 @@ CREATE TABLE IF NOT EXISTS incidents (
   freshness_basis     TEXT,
   created_at          INTEGER NOT NULL,
   extra_ambulance     INTEGER NOT NULL DEFAULT 0,
-  extra_ambulance_id  TEXT
+  extra_ambulance_id  TEXT,
+  -- Bystander geolocation & manual landmark fallback. Null when not reported.
+  location_source     TEXT,
+  location_accuracy_m REAL,
+  location_timestamp  INTEGER,
+  location_status     TEXT,
+  manual_landmark     TEXT
 );
 
 CREATE TABLE IF NOT EXISTS triage (

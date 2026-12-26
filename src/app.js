@@ -18,6 +18,136 @@ const EPHEMERAL_JWT_SECRET = crypto.randomBytes(32).toString('hex');
 // UI applies, and the API reports it so a reader can convert one into the other.
 const DEMO_CLOCK_SCALE = Number(process.env.DEMO_CLOCK_SCALE || 30);
 const QR_TOKEN_RE = /^[a-z0-9][a-z0-9-]{3,39}$/;
+const POOR_ACCURACY_THRESHOLD_M = 100;
+const LOCATION_SOURCES = ['gps', 'gps_approximate', 'manual', 'simulated', 'case'];
+const LOCATION_STATUSES = ['ok', 'poor_accuracy', 'permission_denied', 'unavailable', 'timeout', 'simulated_fallback', 'case_replay', 'pending'];
+
+function isStrictFiniteNumber(v) {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function cleanText(v, maxLen = 160) {
+  const cleaned = v.replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim();
+  return cleaned ? cleaned.slice(0, maxLen) : null;
+}
+
+function validateLatLon(lat, lon, code = 'BAD_COORDINATES') {
+  if (!isStrictFiniteNumber(lat) || !isStrictFiniteNumber(lon)
+    || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+    return { error: { code, message: 'latitude must be a number in -90..90 and longitude in -180..180.' } };
+  }
+  return { lat, lon };
+}
+
+function buildMapUrl(lat, lon, manualLandmark) {
+  if (isStrictFiniteNumber(lat) && isStrictFiniteNumber(lon) && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180) {
+    return `https://www.google.com/maps?q=${encodeURIComponent(`${lat},${lon}`)}`;
+  }
+  if (manualLandmark) {
+    return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(manualLandmark)}`;
+  }
+  return null;
+}
+
+function manualLocationLabel(status, manualLandmark) {
+  if (manualLandmark) return manualLandmark;
+  if (status === 'permission_denied') return 'Manual landmark pending (location permission denied)';
+  if (status === 'timeout') return 'Manual landmark pending (GPS timed out)';
+  if (status === 'unavailable') return 'Manual landmark pending (GPS unavailable)';
+  return 'Location pending (triage not delayed)';
+}
+
+function parseGeolocationPayload(body = {}) {
+  const geoInput = (body.geolocation && typeof body.geolocation === 'object' && !Array.isArray(body.geolocation))
+    ? body.geolocation
+    : null;
+  const hasLatKey = body.latitude !== undefined || (geoInput && geoInput.latitude !== undefined);
+  const hasLonKey = body.longitude !== undefined || (geoInput && geoInput.longitude !== undefined);
+  const rawLat = body.latitude !== undefined ? body.latitude : (geoInput ? geoInput.latitude : undefined);
+  const rawLon = body.longitude !== undefined ? body.longitude : (geoInput ? geoInput.longitude : undefined);
+  const rawAccuracy = body.accuracy !== undefined ? body.accuracy : (geoInput ? geoInput.accuracy : undefined);
+  const rawTimestamp = body.timestamp !== undefined ? body.timestamp : (geoInput ? geoInput.timestamp : undefined);
+  const hasCoords = hasLatKey || hasLonKey;
+
+  if (body.geolocation !== undefined && body.geolocation !== null && !geoInput) {
+    return { error: { code: 'BAD_COORDINATES', message: 'geolocation must be an object with latitude and longitude.' } };
+  }
+
+  let locationSource = null;
+  if (body.locationSource !== undefined && body.locationSource !== null) {
+    if (typeof body.locationSource !== 'string' || !LOCATION_SOURCES.includes(body.locationSource)) {
+      return { error: { code: 'BAD_LOCATION_SOURCE', message: `locationSource must be one of: ${LOCATION_SOURCES.join(', ')}.` } };
+    }
+    locationSource = body.locationSource;
+  }
+
+  let locationStatus = null;
+  if (body.locationStatus !== undefined && body.locationStatus !== null) {
+    if (typeof body.locationStatus !== 'string' || !LOCATION_STATUSES.includes(body.locationStatus)) {
+      return { error: { code: 'BAD_LOCATION_STATUS', message: `locationStatus must be one of: ${LOCATION_STATUSES.join(', ')}.` } };
+    }
+    locationStatus = body.locationStatus;
+  }
+
+  let manualLandmark = null;
+  if (body.manualLandmark !== undefined && body.manualLandmark !== null) {
+    if (typeof body.manualLandmark !== 'string') {
+      return { error: { code: 'BAD_LANDMARK', message: 'manualLandmark must be a string.' } };
+    }
+    manualLandmark = cleanText(body.manualLandmark, 160);
+  }
+
+  let accuracy = null;
+  if (rawAccuracy !== undefined && rawAccuracy !== null) {
+    if (!isStrictFiniteNumber(rawAccuracy) || rawAccuracy < 0 || rawAccuracy > 1000000) {
+      return { error: { code: 'BAD_ACCURACY', message: 'accuracy must be a non-negative finite number in meters.' } };
+    }
+    accuracy = Math.round(rawAccuracy * 10) / 10;
+  }
+
+  let timestamp = null;
+  if (rawTimestamp !== undefined && rawTimestamp !== null) {
+    const maxFutureMs = Date.now() + 24 * 3600 * 1000;
+    if (!isStrictFiniteNumber(rawTimestamp) || rawTimestamp <= 0 || rawTimestamp > maxFutureMs) {
+      return { error: { code: 'BAD_TIMESTAMP', message: 'timestamp must be a valid positive epoch millisecond number.' } };
+    }
+    timestamp = Math.round(rawTimestamp);
+  }
+
+  if (hasCoords) {
+    if (!hasLatKey || !hasLonKey) {
+      return { error: { code: 'BAD_COORDINATES', message: 'Both latitude and longitude are required when sending GPS coordinates.' } };
+    }
+    const checked = validateLatLon(rawLat, rawLon, 'BAD_COORDINATES');
+    if (checked.error) return checked;
+    const isGoodFix = accuracy !== null && accuracy <= POOR_ACCURACY_THRESHOLD_M;
+    return {
+      kind: 'gps',
+      lat: checked.lat,
+      lon: checked.lon,
+      accuracy,
+      timestamp: timestamp ?? Date.now(),
+      manualLandmark,
+      locationSource: isGoodFix ? 'gps' : 'gps_approximate',
+      locationStatus: isGoodFix ? 'ok' : 'poor_accuracy'
+    };
+  }
+
+  if (rawAccuracy !== undefined && rawAccuracy !== null) {
+    return { error: { code: 'BAD_COORDINATES', message: 'accuracy cannot be sent without valid latitude and longitude.' } };
+  }
+
+  if (locationSource === 'manual' || manualLandmark || (locationStatus && ['permission_denied', 'unavailable', 'timeout', 'pending'].includes(locationStatus))) {
+    return {
+      kind: 'manual',
+      manualLandmark,
+      locationSource: 'manual',
+      locationStatus: locationStatus || (manualLandmark ? 'unavailable' : 'pending')
+    };
+  }
+
+  return { kind: 'none', locationSource, locationStatus, manualLandmark };
+}
 
 function createApp(opts = {}) {
   const dbPath = opts.dbPath ?? process.env.DB_PATH ?? './golden-hour.db';
@@ -95,9 +225,31 @@ function createApp(opts = {}) {
 
   function incidentOut(inc) {
     if (!inc) return null;
+    const locationSource = inc.location_source || (inc.case_ref ? 'case' : 'simulated');
+    const isRealGps = locationSource === 'gps' || locationSource === 'gps_approximate';
+    const isApproximate = locationSource === 'gps_approximate' || locationSource === 'manual';
+    const isSimulatedLocation = locationSource === 'simulated';
+    const locationProvenance = locationSource === 'gps'
+      ? `real browser GPS fix${inc.location_accuracy_m != null ? ` (±${Math.round(inc.location_accuracy_m)}m)` : ''}`
+      : locationSource === 'gps_approximate'
+        ? `approximate browser GPS fix${inc.location_accuracy_m != null ? ` (±${Math.round(inc.location_accuracy_m)}m, poor accuracy)` : ' (accuracy unknown)'}`
+        : locationSource === 'manual'
+          ? `manual / approximate landmark (${inc.location_status || 'gps unavailable'}) — no GPS coordinates`
+          : locationSource === 'case'
+            ? 'documented retrospective case coordinates'
+            : 'simulated Walajah demo fallback — not real GPS';
     return {
       id: inc.id, detectedAt: inc.detected_at, qrOpenedAt: inc.qr_opened_at, location: inc.location,
       origin: inc.origin_lat == null ? null : { lat: inc.origin_lat, lon: inc.origin_lon, label: inc.origin_label },
+      locationSource,
+      locationAccuracyM: inc.location_accuracy_m == null ? null : inc.location_accuracy_m,
+      locationTimestamp: inc.location_timestamp == null ? null : inc.location_timestamp,
+      locationStatus: inc.location_status || null,
+      manualLandmark: inc.manual_landmark || null,
+      mapUrl: buildMapUrl(inc.origin_lat, inc.origin_lon, inc.manual_landmark),
+      isRealGps,
+      isApproximate,
+      isSimulatedLocation,
       routingSet: inc.routing_set || null,
       routingProvenance: geo.provenanceForSet(inc.routing_set),
       caseRef: inc.case_ref || null,
@@ -117,6 +269,7 @@ function createApp(opts = {}) {
       bloodGroupAssumed: Boolean(inc.blood_group),
       provenance: {
         incident: 'synthetic demo incident (no real crash)',
+        location: locationProvenance,
         age: 'not collected - the demo does not ask for it',
         bloodGroup: inc.blood_group ? `${inc.blood_group} assumed for scoring; not measured` : 'unknown',
         allergy: 'no Medical ID in this demo; no allergy is recorded or inferred'
@@ -578,37 +731,158 @@ function createApp(opts = {}) {
       token = `${asked || 'qr'}-${suffix}`;
       if (suffix > 99) return fail(res, 409, 'TOKEN_EXHAUSTED', 'Too many incidents on this sticker.');
     }
-    // A case can name its own origin and the measured routing set for that origin. A demo
-    // incident sends neither, so it gets the corridor point the demo drives are measured
-    // from: the same origin the seeded ETAs came from, named on the row a reader sees.
-    const origin = body.origin && typeof body.origin === 'object' ? body.origin
-      : { lat: geo.DEMO_ORIGIN.lat, lon: geo.DEMO_ORIGIN.lon, label: geo.DEMO_ORIGIN.label };
-    let originLat = null;
-    let originLon = null;
-    let originLabel = null;
-    if (origin) {
-      originLat = Number(origin.lat);
-      originLon = Number(origin.lon);
-      if (!Number.isFinite(originLat) || originLat < -90 || originLat > 90
-        || !Number.isFinite(originLon) || originLon < -180 || originLon > 180) {
-        return fail(res, 400, 'BAD_ORIGIN', 'origin must carry numeric lat (-90..90) and lon (-180..180).');
-      }
-      originLabel = String(origin.label || '').slice(0, 160) || null;
-    }
-    const routingSet = body.routingSet ? String(body.routingSet) : geo.DEMO_ORIGIN.routingSet;
+    const parsedGeo = parseGeolocationPayload(body);
+    if (parsedGeo.error) return fail(res, 400, parsedGeo.error.code, parsedGeo.error.message);
+
+    const caseRef = body.caseRef ? String(body.caseRef).slice(0, 160) : null;
+    const freshnessBasis = body.freshnessBasis ? String(body.freshnessBasis).slice(0, 240) : null;
+    let routingSet = body.routingSet ? String(body.routingSet) : null;
     if (routingSet && !/^[a-z0-9][a-z0-9-]{2,60}$/.test(routingSet)) {
       return fail(res, 400, 'BAD_ROUTING_SET', 'routingSet must be a lower-case slug (letters, digits, dashes).');
     }
-    const caseRef = body.caseRef ? String(body.caseRef).slice(0, 160) : null;
-    const freshnessBasis = body.freshnessBasis ? String(body.freshnessBasis).slice(0, 240) : null;
-    const location = originLabel || geo.DEMO_ORIGIN.label;
-    db.prepare(`INSERT INTO incidents (id, detected_at, qr_opened_at, location, mechanism, patient_age, blood_group, status, qr_token, created_at, origin_lat, origin_lon, origin_label, routing_set, case_ref, freshness_basis)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(id, now, now, location, caseRef ? 'case replay (documented incident)' : 'two-wheeler crash (simulated)',
-        'not collected (demo)', 'O+', 'detected', token, now, originLat, originLon, originLabel, routingSet, caseRef, freshnessBasis);
-    audit(req.auth.role || 'public', 'incidents', `Incident ${id} created at ${location}, sticker ${token}${routingSet ? `, routing set ${routingSet}` : ''}`);
+
+    let originLat = null;
+    let originLon = null;
+    let originLabel = null;
+    let locationSource = 'simulated';
+    let locationAccuracyM = null;
+    let locationTimestamp = null;
+    let locationStatus = 'simulated_fallback';
+    let manualLandmark = parsedGeo.manualLandmark || null;
+    let location = geo.DEMO_ORIGIN.label;
+
+    if (parsedGeo.kind === 'gps') {
+      originLat = parsedGeo.lat;
+      originLon = parsedGeo.lon;
+      locationAccuracyM = parsedGeo.accuracy;
+      locationTimestamp = parsedGeo.timestamp;
+      locationSource = parsedGeo.locationSource;
+      locationStatus = parsedGeo.locationStatus;
+      const coordText = `GPS ${originLat.toFixed(5)}, ${originLon.toFixed(5)}`;
+      originLabel = manualLandmark ? `${manualLandmark} (${coordText})` : coordText;
+      location = originLabel;
+      // Do not attach demo Walajah OSRM drives to a real bystander GPS point unless caller supplied a routingSet.
+    } else if (body.origin !== undefined && body.origin !== null) {
+      if (typeof body.origin !== 'object' || Array.isArray(body.origin)) {
+        return fail(res, 400, 'BAD_ORIGIN', 'origin must carry numeric lat (-90..90) and lon (-180..180).');
+      }
+      const checked = validateLatLon(body.origin.lat, body.origin.lon, 'BAD_ORIGIN');
+      if (checked.error) return fail(res, 400, 'BAD_ORIGIN', 'origin must carry numeric lat (-90..90) and lon (-180..180).');
+      originLat = checked.lat;
+      originLon = checked.lon;
+      originLabel = body.origin.label ? cleanText(String(body.origin.label), 160) : null;
+      location = originLabel || `${originLat.toFixed(5)}, ${originLon.toFixed(5)}`;
+      locationSource = parsedGeo.locationSource || (caseRef ? 'case' : 'simulated');
+      locationStatus = parsedGeo.locationStatus || (caseRef ? 'case_replay' : 'simulated_fallback');
+      if (!routingSet && !caseRef) routingSet = geo.DEMO_ORIGIN.routingSet;
+    } else if (parsedGeo.kind === 'manual') {
+      // Do not fall back to Walajah demo coordinates when the bystander location is manual/denied/unavailable/pending.
+      originLat = null;
+      originLon = null;
+      originLabel = null;
+      locationSource = 'manual';
+      locationStatus = parsedGeo.locationStatus;
+      location = manualLocationLabel(locationStatus, manualLandmark);
+      routingSet = body.routingSet ? routingSet : null;
+    } else {
+      // Existing demo/replay fallback: explicitly labelled simulated Walajah origin.
+      originLat = geo.DEMO_ORIGIN.lat;
+      originLon = geo.DEMO_ORIGIN.lon;
+      originLabel = geo.DEMO_ORIGIN.label;
+      location = originLabel;
+      routingSet = routingSet || geo.DEMO_ORIGIN.routingSet;
+      locationSource = 'simulated';
+      locationStatus = 'simulated_fallback';
+    }
+
+    db.prepare(`INSERT INTO incidents (
+        id, detected_at, qr_opened_at, location, mechanism, patient_age, blood_group, status, qr_token, created_at,
+        origin_lat, origin_lon, origin_label, routing_set, case_ref, freshness_basis,
+        location_source, location_accuracy_m, location_timestamp, location_status, manual_landmark
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(
+        id, now, now, location, caseRef ? 'case replay (documented incident)' : 'two-wheeler crash (simulated)',
+        'not collected (demo)', 'O+', 'detected', token, now,
+        originLat, originLon, originLabel, routingSet, caseRef, freshnessBasis,
+        locationSource, locationAccuracyM, locationTimestamp, locationStatus, manualLandmark
+      );
+    audit(
+      req.auth.role || 'public',
+      'incidents',
+      `Incident ${id} created [${locationSource}${locationAccuracyM != null ? ` ±${Math.round(locationAccuracyM)}m` : ''}] at ${location}, sticker ${token}${routingSet ? `, routing set ${routingSet}` : ''}`
+    );
     const responseRole = (req.auth.role === 'dispatch' || req.auth.role === 'admin') ? req.auth.role : 'bystander';
     res.status(201).json(buildSnapshot(responseRole, { hospitalId: req.auth.hospitalId }));
+  });
+
+  // Public (with matching QR token) or staff: update bystander GPS or manual landmark without blocking triage.
+  router.patch('/incidents/current/location', (req, res) => {
+    if (req.auth.error) return fail(res, 401, 'INVALID_TOKEN', 'Authorization token is invalid or expired.');
+    const inc = getCurrentIncident();
+    if (!inc) return fail(res, 404, 'NO_INCIDENT', 'No active incident.');
+    const body = req.body || {};
+    const isStaff = req.auth.role === 'dispatch' || req.auth.role === 'admin';
+    if (!isStaff) {
+      const token = String(body.token || req.query.token || '').trim();
+      if (!token) {
+        return fail(res, 401, 'TOKEN_REQUIRED', 'The QR token is required to update this incident location.');
+      }
+      if (token !== inc.qr_token) {
+        return fail(res, 403, 'TOKEN_MISMATCH', `Sticker ${token} is not the active incident (${inc.id}).`);
+      }
+    }
+
+    const parsedGeo = parseGeolocationPayload(body);
+    if (parsedGeo.error) return fail(res, 400, parsedGeo.error.code, parsedGeo.error.message);
+    if (parsedGeo.kind === 'none') {
+      return fail(res, 400, 'BAD_LOCATION', 'Provide valid latitude/longitude or a manualLandmark/locationStatus.');
+    }
+
+    const currentSource = inc.location_source || (inc.case_ref ? 'case' : 'simulated');
+    if (parsedGeo.kind === 'gps') {
+      const coordText = `GPS ${parsedGeo.lat.toFixed(5)}, ${parsedGeo.lon.toFixed(5)}`;
+      const nextLandmark = parsedGeo.manualLandmark !== null ? parsedGeo.manualLandmark : (inc.manual_landmark || null);
+      const nextLabel = nextLandmark ? `${nextLandmark} (${coordText})` : coordText;
+      db.prepare(`UPDATE incidents
+        SET origin_lat = ?, origin_lon = ?, origin_label = ?, location = ?,
+            location_source = ?, location_accuracy_m = ?, location_timestamp = ?, location_status = ?,
+            manual_landmark = ?, routing_set = NULL
+        WHERE id = ?`)
+        .run(
+          parsedGeo.lat, parsedGeo.lon, nextLabel, nextLabel,
+          parsedGeo.locationSource, parsedGeo.accuracy, parsedGeo.timestamp, parsedGeo.locationStatus,
+          nextLandmark, inc.id
+        );
+      audit(
+        req.auth.role || 'bystander',
+        'incidents/location',
+        `${inc.id}: updated [${parsedGeo.locationSource}${parsedGeo.accuracy != null ? ` ±${Math.round(parsedGeo.accuracy)}m` : ''}] ${coordText}${nextLandmark ? ` (${nextLandmark})` : ''}`
+      );
+    } else if (parsedGeo.kind === 'manual') {
+      const hasExistingRealGps = currentSource === 'gps' || currentSource === 'gps_approximate';
+      if (hasExistingRealGps && parsedGeo.manualLandmark) {
+        // Enrich an existing real GPS fix with a bystander landmark without discarding its coordinates.
+        const coordText = `GPS ${inc.origin_lat.toFixed(5)}, ${inc.origin_lon.toFixed(5)}`;
+        const nextLabel = `${parsedGeo.manualLandmark} (${coordText})`;
+        db.prepare('UPDATE incidents SET manual_landmark = ?, origin_label = ?, location = ? WHERE id = ?')
+          .run(parsedGeo.manualLandmark, nextLabel, nextLabel, inc.id);
+        audit(req.auth.role || 'bystander', 'incidents/location', `${inc.id}: landmark added to ${currentSource}: ${parsedGeo.manualLandmark}`);
+      } else if (!hasExistingRealGps) {
+        const nextLandmark = parsedGeo.manualLandmark !== null ? parsedGeo.manualLandmark : (inc.manual_landmark || null);
+        const nextStatus = parsedGeo.locationStatus || (nextLandmark ? 'unavailable' : 'pending');
+        const nextLocation = manualLocationLabel(nextStatus, nextLandmark);
+        db.prepare(`UPDATE incidents
+          SET origin_lat = NULL, origin_lon = NULL, origin_label = NULL, location = ?,
+              location_source = 'manual', location_accuracy_m = NULL, location_timestamp = NULL,
+              location_status = ?, manual_landmark = ?, routing_set = NULL
+          WHERE id = ?`)
+          .run(nextLocation, nextStatus, nextLandmark, inc.id);
+        audit(req.auth.role || 'bystander', 'incidents/location', `${inc.id}: manual/approximate location [${nextStatus}] ${nextLocation}`);
+      }
+    }
+
+    const responseRole = isStaff ? req.auth.role : 'bystander';
+    res.json(buildSnapshot(responseRole, { hospitalId: req.auth.hospitalId }));
   });
 
   // Public: the bystander page checks the sticker in its URL against the active incident.
@@ -659,6 +933,20 @@ function createApp(opts = {}) {
     const guidanceSeconds = Math.round(((now - (inc.qr_opened_at || inc.detected_at)) / 100)) / 10;
     db.prepare("UPDATE incidents SET status = 'ambulance-to-scene', ambulance_id = ?, ambulance_dispatched_at = ?, guide_steps_done = ?, guidance_seconds = ? WHERE id = ?")
       .run(ambulanceId, ambulanceDispatchedAt, guideStepsDone, guidanceSeconds, inc.id);
+    if (typeof body.manualLandmark === 'string') {
+      const lm = cleanText(body.manualLandmark, 160);
+      if (lm) {
+        const curSrc = inc.location_source || (inc.case_ref ? 'case' : 'simulated');
+        if ((curSrc === 'gps' || curSrc === 'gps_approximate') && inc.origin_lat != null && inc.origin_lon != null) {
+          const coordText = `GPS ${inc.origin_lat.toFixed(5)}, ${inc.origin_lon.toFixed(5)}`;
+          const nextLabel = `${lm} (${coordText})`;
+          db.prepare('UPDATE incidents SET manual_landmark = ?, origin_label = ?, location = ? WHERE id = ?').run(lm, nextLabel, nextLabel, inc.id);
+        } else {
+          db.prepare("UPDATE incidents SET manual_landmark = ?, location = ?, location_source = 'manual', origin_lat = NULL, origin_lon = NULL, origin_label = NULL, routing_set = NULL WHERE id = ?")
+            .run(lm, lm, inc.id);
+        }
+      }
+    }
     // Section 5.1: multiple patients means a red flag AND an extra ambulance requested.
     // Additive: the single-patient path never enters this block.
     if (tri.extraAmbulance) {

@@ -24,6 +24,12 @@ test('the team bundle is served from the app root with its assets', () => {
   assert.ok(bundleJs.includes('Not known (no Medical ID in this demo)'), 'updated allergy warning text present');
   assert.equal(bundleJs.includes('None recorded (this demo has no Medical ID)'), false, 'old allergy warning removed');
   assert.ok(bundleJs.includes('OSRM driving'), 'ETA source formatting present');
+  assert.ok(bundleJs.includes('Allow location access so the ambulance can find you'), 'English geolocation prompt present');
+  assert.ok(bundleJs.includes('ஆம்புலன்ஸுக்காக உங்கள் இடத்தைப் பகிர அனுமதி வழங்கவும்'), 'Tamil geolocation prompt present');
+  assert.ok(bundleJs.includes('/api/incidents/current/location'), 'frontend syncs late/manual location via PATCH endpoint');
+  assert.ok(bundleJs.includes('SIMULATED DEMO FALLBACK'), 'simulated demo fallback clearly labelled');
+  assert.ok(bundleJs.includes('MANUAL / APPROXIMATE'), 'manual/approximate location clearly labelled');
+  assert.ok(bundleJs.includes('Open map for '), 'dispatch ambulance map link present');
 });
 
 test('our own page still speaks the Section 11 contract', () => {

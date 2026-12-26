@@ -106,7 +106,12 @@ function openDb(dbPath) {
     'ALTER TABLE incidents ADD COLUMN case_ref TEXT',
     'ALTER TABLE incidents ADD COLUMN freshness_basis TEXT',
     'ALTER TABLE incidents ADD COLUMN ambulance_dispatched_at INTEGER',
-    'ALTER TABLE pre_alerts ADD COLUMN acknowledged_at INTEGER'
+    'ALTER TABLE pre_alerts ADD COLUMN acknowledged_at INTEGER',
+    'ALTER TABLE incidents ADD COLUMN location_source TEXT',
+    'ALTER TABLE incidents ADD COLUMN location_accuracy_m REAL',
+    'ALTER TABLE incidents ADD COLUMN location_timestamp INTEGER',
+    'ALTER TABLE incidents ADD COLUMN location_status TEXT',
+    'ALTER TABLE incidents ADD COLUMN manual_landmark TEXT'
   ]) {
     try { db.exec(ddl); } catch { /* column already there */ }
   }
